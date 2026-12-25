@@ -17,6 +17,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Optional
 
+from app.application.use_cases import kpi_admin as adm
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -248,7 +249,7 @@ _DAY = "(v.start_time AT TIME ZONE :tz)::date"
 async def series(s: AsyncSession, officer_id: uuid.UUID, kind: str, code: str) -> dict:
     """Actual vs needed pace across the days of the period (cumulative)."""
     if code not in SERIES_ITEMS:
-        raise ValueError("A pace line is only available for the visit-based goals.")
+        raise adm.KpiAdminError("A pace line is only available for the visit-based goals.")
     today = company_today()
     period = await eng.ensure_period(s, kind, today)
     start, end = period["start"], min(period["end"], today)
@@ -411,6 +412,6 @@ async def entries(s: AsyncSession, officer_id: uuid.UUID, kind: str, code: str) 
         rows = [{"title": r.name, "subtitle": f"Expected {float(r.expected):,.0f} {'₹' if r.unit == 'rupees' else 'units'}", "date": None}
                 for r in (await s.execute(text(q), {"p": period["id"], "o": officer_id})).all()]
     else:
-        raise ValueError("No list is available for this item.")
+        raise adm.KpiAdminError("No list is available for this item.")
     return {"code": code, "count": len(rows), "rows": rows[:200]}
 

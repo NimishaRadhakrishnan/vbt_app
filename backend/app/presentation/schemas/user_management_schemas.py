@@ -32,7 +32,7 @@ class CreateUserRequest(BaseModel):
     phone: Optional[str] = None
     password: str = Field(..., min_length=8)
     full_name: str = Field(..., min_length=1)
-    role: str = Field(..., pattern="^(admin|manager|field_officer|dealer|farmer)$")
+    role: str = Field(..., pattern="^(admin|hr|manager|field_officer|dealer|farmer)$")
     employee_id: str = Field(..., min_length=1, max_length=50)
     manager_id: Optional[uuid.UUID] = None
     device_id: Optional[str] = None
@@ -55,7 +55,7 @@ class EditUserRequest(BaseModel):
     email: Optional[EmailStr] = None
     phone: Optional[str] = None
     full_name: str = Field(..., min_length=1)
-    role: str = Field(..., pattern="^(admin|manager|field_officer|dealer|farmer)$")
+    role: str = Field(..., pattern="^(admin|hr|manager|field_officer|dealer|farmer)$")
     employee_id: str = Field(..., min_length=1, max_length=50)
     manager_id: Optional[uuid.UUID] = None
     device_id: Optional[str] = None
@@ -115,6 +115,28 @@ class UserResponse(BaseModel):
     work_mode: str = "both"
     created_at: datetime
     updated_at: datetime
+
+
+class AssignedOfficerResponse(BaseModel):
+    """One officer in a supervisor's Assigned Officers list.
+
+    Deliberately NOT `UserResponse`. That carries `device_id`, and
+    attendance check-in is bound to the device id - handing it to every
+    supervisor weakens the control attendance integrity rests on, which is
+    the reason `GET /users` is admin-only in the first place. A supervisor
+    needs to know who is on their team and whether the account is live;
+    they do not need the device binding or the login-failure counters.
+    """
+
+    id: uuid.UUID
+    full_name: str
+    employee_id: Optional[str] = None
+    role: str
+    is_active: bool
+    # Whether this officer in turn supervises others, so the UI can show
+    # that the team has a layer below it rather than implying a flat list.
+    supervises_others: bool = False
+    pending_leave_count: int = 0
 
 
 class UserListResponse(BaseModel):

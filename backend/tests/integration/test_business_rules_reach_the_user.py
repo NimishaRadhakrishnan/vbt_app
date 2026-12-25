@@ -56,7 +56,13 @@ async def test_duplicate_check_in_is_409_with_the_real_message() -> None:
         # reached, and this test passes or fails depending on whether someone
         # happened to accept consent earlier in the session.
         disclosure = await client.get("/api/v1/consent/location", headers=headers)
-        version = (disclosure.json() or {}).get("version") or 1
+        # `required_version`, not `version`. The old `.get("version") or 1`
+        # never matched a real field, so it always sent 1 - fine until a v2
+        # existed, after which consent was never actually granted and this
+        # test failed on a 403 that had nothing to do with duplicate
+        # check-ins. The comment above about session ordering was describing
+        # the symptom of this.
+        version = disclosure.json()["required_version"]
         await client.post(
             "/api/v1/consent/location",
             headers=headers,

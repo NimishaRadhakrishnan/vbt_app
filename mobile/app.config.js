@@ -21,7 +21,7 @@ module.exports = {
     name: IS_DEV ? "VBT One (Dev)" : "VBT One",
     slug: "vishakan-biotech-ffm",
     owner: "vishakanbiotech",
-    version: "1.0.0",
+    version: "1.0.3",
     orientation: "portrait",
     userInterfaceStyle: "light",
     icon: "./assets/icon.png",
@@ -98,7 +98,7 @@ module.exports = {
         foregroundImage: "./assets/adaptive-icon.png",
         backgroundColor: "#ffffff",
       },
-      versionCode: 1,
+      versionCode: 11,
 
       // ----------------------------------------------------------------
       // PHASE 3A ITEM 4 — the full location permission set.
@@ -130,6 +130,27 @@ module.exports = {
         "POST_NOTIFICATIONS",
         "WAKE_LOCK",
       ],
+
+      // RECORD_AUDIO is stripped here, not left to the plugins.
+      //
+      // expo-image-picker's config plugin adds RECORD_AUDIO
+      // unconditionally and then removes it again when
+      // microphonePermission is false; expo-camera adds it when
+      // recordAudioAndroid is true. This app sets both to false and the
+      // permission still survived into the generated manifest, so the
+      // add/remove ordering between the two plugins cannot be relied on.
+      //
+      // It matters beyond tidiness: the Play data safety declaration says
+      // no audio is collected, which is true - the app has no recording
+      // feature and sends no audio anywhere. A manifest asking for the
+      // microphone while the declaration denies using it is the kind of
+      // contradiction that gets a submission questioned, and on an app
+      // that already has to justify background location, that is not a
+      // conversation worth inviting.
+      //
+      // blockedPermissions is applied after all plugins have run, so it
+      // settles the question regardless of their order.
+      blockedPermissions: ["android.permission.RECORD_AUDIO"],
     },
 
     plugins: [
@@ -172,6 +193,25 @@ module.exports = {
 
       // PHASE 3A ITEM 3 — see plugins/withMonitoringTool.js.
       "./plugins/withMonitoringTool",
+      [
+        "expo-build-properties",
+        {
+          android: {
+            // Play's automatic protection requires 24+. Expo SDK 51
+            // defaulted to 23, which Play rejected on upload.
+            minSdkVersion: 24,
+            // Play has required target API 36 for new apps and updates
+            // since 31 August 2026, and the extension window closed on
+            // 1 November 2026. SDK 54 / React Native 0.81 defaults to 36
+            // already, so these two lines do not fight the default -
+            // they pin it, so a future dependency bump cannot silently
+            // drop the app below the level Play will accept. This is the
+            // whole reason for the SDK 51 -> 54 upgrade.
+            compileSdkVersion: 36,
+            targetSdkVersion: 36,
+          },
+        },
+      ],
     ],
 
     extra: {

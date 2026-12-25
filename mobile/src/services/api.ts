@@ -168,6 +168,39 @@ class FFMAPIClient {
     return !!this.token;
   }
 
+  /**
+   * Sign out properly: tell the server first, then clear this device.
+   *
+   * `logout()` below only ever cleared local storage, so the refresh token
+   * stayed valid on the server until it expired on its own - and nothing
+   * released the device's push registration either. The web app has always
+   * called POST /auth/logout; the phone never did.
+   *
+   * The server call is best-effort on purpose. If the phone is offline, or
+   * the server refuses (the 17:30 day-closure gate returns an error for
+   * field officers), the officer is still signed out of this device. The
+   * alternative - trapping someone inside the app because the network is
+   * down - is worse, and the day-closure gate is already enforced before
+   * this is reached. The cost of the best-effort path is a refresh token
+   * that lives out its remaining TTL, which is what happened every time
+   * before this existed.
+   *
+   * Use this for a deliberate sign-out. For a session the server has
+   * already rejected, call logout() directly - there is nothing left to
+   * revoke and the call would only 401.
+   */
+  public async signOut(): Promise<void> {
+    const refreshToken = this.refreshToken;
+    if (refreshToken) {
+      try {
+        await this.sendRequest('/auth/logout', 'POST', { refresh_token: refreshToken }, false, 5000);
+      } catch (err) {
+        console.warn('[auth] server sign-out did not complete; clearing this device anyway', err);
+      }
+    }
+    this.logout();
+  }
+
   public logout() {
     this.token = null;
     this.refreshToken = null;

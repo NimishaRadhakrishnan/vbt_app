@@ -7,7 +7,7 @@ import { color, font, fontWeight, spacing, radius } from '../theme';
 // shared CMS here. If the wording changes, update both files together.
 const PRIVACY_POLICY_URL = 'https://vishakanbiotech.com/privacy';
 const LAST_UPDATED = 'August 24, 2026';
-const CONTACT_EMAIL = 'privacy@vishakanbiotech.com';
+const CONTACT_EMAIL = 'info@vishakanbiotech.com';
 
 export default function PrivacyPolicyScreen() {
   return (

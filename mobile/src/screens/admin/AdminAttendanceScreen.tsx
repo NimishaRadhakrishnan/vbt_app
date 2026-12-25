@@ -115,22 +115,27 @@ function shortDay(day: string): string {
 }
 
 async function loadDay(date: string): Promise<DayData> {
-  const isToday = date === istToday();
-
-  // Today's roster comes from the server's own roster view (active field and
-  // sales officers). That view has no date option, so any other day uses the
-  // active officers from the user list.
-  const rosterReq: Promise<RosterOfficer[]> = isToday
-    ? apiClient.request('/attendance/roster-status', 'GET', 'admin_action').then((res) =>
-        asList<{ officer_id: string; full_name: string; role: string }>(res).map((r) => ({
-          id: r.officer_id, name: r.full_name, role: r.role,
-        })),
-      )
-    : apiClient.request('/users?limit=200', 'GET', 'admin_action').then((res) =>
-        asList<{ id: string; full_name: string; role: string; is_active: boolean }>(res)
-          .filter((u) => u.is_active && TRACKED_ROLES.includes(u.role))
-          .map((u) => ({ id: u.id, name: u.full_name, role: u.role })),
-      );
+  // The roster always comes from the server's own roster view, for today
+  // and for any past date alike.
+  //
+  // A past date used to fall back to `/users?limit=200`, filtered to
+  // active officers. That returned the same set - roster-status selects
+  // exactly `role = 'field_officer' AND is_active AND NOT is_deleted`,
+  // which is what TRACKED_ROLES filters for - so the two branches only
+  // ever differed in who was allowed to call them. `/users` is admin-only
+  // because it carries device ids, so on any date but today this screen
+  // 403'd for HR and for a supervising officer, both of whom are entitled
+  // to the attendance itself. It also silently capped the roster at 200.
+  //
+  // Neither branch ever answered "who was active back then" - both list
+  // who is active NOW - so nothing is lost by dropping the fallback.
+  const rosterReq: Promise<RosterOfficer[]> = apiClient
+    .request('/attendance/roster-status', 'GET', 'admin_action')
+    .then((res) =>
+      asList<{ officer_id: string; full_name: string; role: string }>(res)
+        .filter((r) => TRACKED_ROLES.includes(r.role))
+        .map((r) => ({ id: r.officer_id, name: r.full_name, role: r.role })),
+    );
 
   // Leave is extra context; if it cannot be loaded the screen still works and
   // says so.

@@ -9,7 +9,7 @@
 // both, and update both "last updated" dates together.
 
 const LAST_UPDATED = "August 24, 2026";
-const CONTACT_EMAIL = "privacy@vishakanbiotech.com";
+const CONTACT_EMAIL = "info@vishakanbiotech.com";
 
 export const metadata = {
   title: "Privacy Policy — VBT One",

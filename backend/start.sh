@@ -5,6 +5,49 @@
 # shell operators in a single command-line field.
 set -e
 
+# MIGRATIONS, AND WHY THE BRANCH CHECK IS SEPARATE
+# ------------------------------------------------
+# `alembic upgrade head` fails outright when the migration history has more
+# than one head, which happens whenever two branches add a migration from
+# the same parent. With `set -e` that exits the script, Docker restarts the
+# container, and it fails again - a crash loop that takes the whole API
+# down.
+#
+# That is exactly what happened on 1 December 2026: one migration branched
+# from an older parent, `upgrade head` refused to guess, and the backend
+# restarted every few seconds until the offending file was removed. The
+# site was down for twenty minutes for what was really a "this deploy is
+# not ready" condition.
+#
+# A migration branch should stop THE DEPLOY, not the service. So the heads
+# are counted first and the failure is reported in words a person can act
+# on, without the container entering a restart loop over it.
+echo "Checking migration history..."
+HEAD_COUNT="$(alembic heads 2>/dev/null | grep -c '(head)' || true)"
+
+if [ "${HEAD_COUNT:-0}" -gt 1 ]; then
+    echo "----------------------------------------------------------------"
+    echo "REFUSING TO START: the migration history has $HEAD_COUNT heads."
+    echo ""
+    alembic heads 2>/dev/null || true
+    echo ""
+    echo "Two migrations share a parent, so there is no single 'latest' to"
+    echo "upgrade to. This is a packaging problem, not a database problem:"
+    echo "the database is untouched and the previous image still works."
+    echo ""
+    echo "Fix it by re-pointing the newer migration's down_revision at the"
+    echo "real head, or by adding a merge revision:"
+    echo "    alembic merge -m 'merge heads' <rev1> <rev2>"
+    echo ""
+    echo "Do NOT 'alembic upgrade heads' (plural) to get past this - that"
+    echo "applies both branches in an arbitrary order."
+    echo "----------------------------------------------------------------"
+    # Sleep before exiting so the restart loop is slow and legible in the
+    # logs rather than thousands of identical lines per minute.
+    sleep 30
+    exit 1
+fi
+
 echo "Running database migrations..."
 alembic upgrade head
 

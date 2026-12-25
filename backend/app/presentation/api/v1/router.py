@@ -18,6 +18,7 @@ from app.presentation.api.v1.routers.farmer_router import router as farmer_route
 from app.presentation.api.v1.routers.dealer_router import router as dealer_router
 from app.presentation.api.v1.routers.crop_issue_router import router as crop_issue_router
 from app.presentation.api.v1.routers.report_router import router as report_router
+from app.presentation.api.v1.routers.field_network_export_router import router as field_network_export_router
 from app.presentation.api.v1.routers.daily_report_router import router as daily_report_router
 from app.presentation.api.v1.routers.health_router import router as health_router
 from app.presentation.api.v1.routers.user_management_router import router as user_management_router
@@ -62,6 +63,7 @@ api_v1_router.include_router(farmer_router)
 api_v1_router.include_router(dealer_router)
 api_v1_router.include_router(crop_issue_router)
 api_v1_router.include_router(report_router)
+api_v1_router.include_router(field_network_export_router)
 api_v1_router.include_router(daily_report_router)
 api_v1_router.include_router(user_management_router)
 api_v1_router.include_router(notification_router)

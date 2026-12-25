@@ -5,6 +5,7 @@ import { apiClient } from '../services/api';
 import { LocationService } from '../services/LocationService';
 import { color, font, fontWeight, spacing, radius } from '../theme';
 import { MORE_SECTION_IDS, sectionsForRole } from '../navigation/navConfig';
+import { SafeAreaView } from 'react-native-safe-area-context';
 
 // Roles the day-closure gate applies to - mirrors the web frontend's
 // `requiresDayClosure` check exactly (app/dashboard/page.tsx). Admin and
@@ -51,7 +52,10 @@ export default function ProfileScreen({ navigation }: any) {
     // mid-shift without checking out first. No-op if nothing is
     // running, so always safe to call.
     await LocationService.stopTracking();
-    apiClient.logout();
+    // signOut, not logout: this revokes the refresh token and releases the
+    // push registration on the server before clearing the device. logout()
+    // alone left the session valid server-side.
+    await apiClient.signOut();
     // Profile now sits inside its own nested stack (Tab > ProfileStack
     // > ProfileHome), so getParent() once only reaches ProfileStack -
     // need to go up twice to reach the outer auth stack that owns
@@ -109,6 +113,12 @@ export default function ProfileScreen({ navigation }: any) {
     .join('');
 
   return (
+    // Registered as MoreHome with headerShown: false, so there is no
+    // navigation header to absorb the status-bar inset. Under SDK 54's
+    // enforced edge-to-edge the first row of this list would otherwise sit
+    // underneath the clock and battery icons. Only the top edge: the tab
+    // bar below already handles the bottom one.
+    <SafeAreaView style={{ flex: 1 }} edges={['top']}>
     <ScrollView style={styles.container}>
       <View style={styles.card}>
         <View style={styles.avatar}>
@@ -161,6 +171,7 @@ export default function ProfileScreen({ navigation }: any) {
         <MenuRow label="Sign Out" onPress={handleLogout} destructive last />
       </View>
     </ScrollView>
+    </SafeAreaView>
   );
 }
 

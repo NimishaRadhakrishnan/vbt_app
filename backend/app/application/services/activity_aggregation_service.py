@@ -179,6 +179,7 @@ _MONTHLY_TARGET_HIT_RATE_SQL = f"""
             COALESCE({_MONTHLY_TARGET_SQL}, 25) AS monthly_task_target
         FROM users u
         WHERE u.role NOT IN :exclude_roles
+        {{officer_scope}}
     )
     SELECT
         COUNT(*) FILTER (WHERE monthly_tasks_completed >= monthly_task_target) AS hit_count,
@@ -203,12 +204,27 @@ class ActivityAggregationService:
         *,
         user_id: Optional[uuid.UUID] = None,
         manager_id: Optional[uuid.UUID] = None,
+        officer_ids: Optional[Sequence[uuid.UUID]] = None,
         order_by_name: bool = False,
     ) -> Sequence[Row]:
         """Productivity's per-officer rollup (tasks/attendance/plans/crop
-        issues/visits) for a due_date-windowed period. Pass ``user_id``
-        for a single officer, ``manager_id`` to scope to one manager's
-        team, or neither for all matching officers."""
+        issues/visits) for a due_date-windowed period.
+
+        Pass ``user_id`` for a single officer, ``manager_id`` to scope to
+        one manager's *direct* reports, ``officer_ids`` to scope to an
+        explicit set, or none of them for all matching officers.
+
+        ``officer_ids`` exists so a caller's visible scope is applied in the
+        query rather than by discarding rows afterwards. Filtering in Python
+        meant building the whole company's rollup - every subquery in this
+        SQL, for every officer - and throwing most of it away; and it would
+        under-report the moment this query grew a LIMIT, because rows would
+        be dropped after the cut rather than before it.
+
+        ``officer_ids=[]`` is a real argument: an empty allowed set means
+        "no officers" and returns nothing. Callers meaning "no restriction"
+        must pass ``None``.
+        """
         query = _OFFICER_ACTIVITY_SUMMARY_SQL
         params: dict = {"period_start": period_start, "period_end": period_end}
 
@@ -218,10 +234,15 @@ class ActivityAggregationService:
         if manager_id is not None:
             query += " AND u.manager_id = :manager_id"
             params["manager_id"] = manager_id
+        if officer_ids is not None:
+            query += " AND u.id = ANY(:officer_ids)"
+            params["officer_ids"] = list(officer_ids)
         if order_by_name:
             query += " ORDER BY u.full_name ASC"
 
-        result = await self._session.execute(text(query).bindparams(**params))
+        # execute(text, params) rather than bindparams: the id list has to
+        # reach asyncpg as an array for `= ANY(...)`.
+        result = await self._session.execute(text(query), params)
         return result.all()
 
     async def get_momentum_summary(
@@ -247,15 +268,46 @@ class ActivityAggregationService:
         return result.first()
 
     async def get_monthly_target_hit_rate(
-        self, start_of_month: date, exclude_roles: tuple[str, ...] = ("admin",)
+        self,
+        start_of_month: date,
+        exclude_roles: tuple[str, ...] = ("admin",),
+        officer_ids: Optional[Sequence[uuid.UUID]] = None,
     ) -> tuple[int, int]:
-        """Team-wide (hit_count, total_count) for /momentum/team's
-        percent-hit-target figure — one bulk query, not one per officer."""
+        """(hit_count, total_count) for /momentum/team's percent-hit-target
+        figure — one bulk query, not one per officer.
+
+        ``officer_ids`` restricts the population to an explicit set, so a
+        supervisor's "percent of officers who hit their target" is about
+        their own officers. Without it the figure was company-wide on every
+        screen, which quietly makes a supervisor's team card not about their
+        team. ``None`` means the whole company; an empty sequence means
+        nobody and yields (0, 0).
+
+        The scope goes in through a named ``{officer_scope}`` placeholder
+        rather than a string replace on the WHERE line, because a replace
+        that stops matching fails silently and the thing that would silently
+        disappear is an access-control filter. An unfilled placeholder is a
+        loud KeyError instead.
+
+        It sits inside the CTE deliberately: the outer SELECT counts the rows
+        the CTE produced, so filtering outside it would leave the
+        denominator company-wide and report a percentage of the wrong total.
+        """
+        params: dict = {
+            "start_of_month": start_of_month,
+            "exclude_roles": list(exclude_roles),
+        }
+        if officer_ids is None:
+            query = _MONTHLY_TARGET_HIT_RATE_SQL.format(officer_scope="")
+        else:
+            query = _MONTHLY_TARGET_HIT_RATE_SQL.format(
+                officer_scope="AND u.id = ANY(:officer_ids)"
+            )
+            params["officer_ids"] = list(officer_ids)
+
         result = await self._session.execute(
-            text(_MONTHLY_TARGET_HIT_RATE_SQL).bindparams(
-                bindparam("exclude_roles", expanding=True)
-            ),
-            {"start_of_month": start_of_month, "exclude_roles": list(exclude_roles)},
+            text(query).bindparams(bindparam("exclude_roles", expanding=True)),
+            params,
         )
         row = result.first()
         if not row:

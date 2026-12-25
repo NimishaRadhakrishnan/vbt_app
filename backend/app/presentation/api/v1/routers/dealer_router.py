@@ -4,6 +4,7 @@ Dealer and Inventory Router endpoints.
 
 from __future__ import annotations
 
+from app.infrastructure.config.company_time import company_today
 from app.infrastructure.cache.kpi_queue import enqueue_with_manager
 
 import uuid
@@ -17,6 +18,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.application.use_cases.dealer_use_case import DealerUseCase
 from app.core.container import get_dealer_use_case
 from app.infrastructure.database.session import get_db_session
+from app.application.services.officer_scope import (
+    can_view_officer,
+    sees_all_officers,
+    visible_officer_ids,
+)
 from app.presentation.api.v1.dependencies import CurrentUser, require_role
 from app.domain.value_objects.role import Role
 from app.presentation.schemas.dealer_schemas import (
@@ -255,8 +261,12 @@ async def list_my_orders(
 ) -> list[dict]:
     """Orders an officer received or placed, with what has been paid and
     what is still due. Officers see orders they booked and orders of dealers
-    assigned to them; admin/manager see everything."""
-    is_privileged = current_user.role in ("admin", "manager")
+    assigned to them; a manager sees their own reporting line; admin and
+    HR see everything."""
+    # A manager is no longer "privileged" enough to see the whole company
+    # here. Rule 1 scopes them to their reporting line like everywhere
+    # else, so this endpoint and the payments guard finally agree.
+    is_privileged = sees_all_officers(current_user)
     query = """
         SELECT o.id, o.dealer_id, d.name AS dealer_name, d.phone AS dealer_phone, o.status,
                o.total_amount, o.payment_deadline, o.payment_terms, o.comments, o.order_date,
@@ -267,10 +277,17 @@ async def list_my_orders(
     """
     params: dict = {"lim": max(1, min(limit, 300))}
     if not is_privileged:
-        query += " AND (o.created_by = :uid OR d.assigned_sales_officer_id = :uid)"
-        params["uid"] = current_user.user_id
+        # The canonical rule: mine if I raised it, or the dealer is mine.
+        # For a manager "mine" widens to their line, so one code path
+        # serves both.
+        scope = await visible_officer_ids(session, current_user)
+        params["scope_ids"] = [current_user.user_id] if scope is None else sorted(scope)
+        query += (" AND (o.created_by = ANY(:scope_ids)"
+                  " OR d.assigned_sales_officer_id = ANY(:scope_ids))")
     query += " ORDER BY o.order_date DESC LIMIT :lim"
-    rows = (await session.execute(text(query).bindparams(**params))).all()
+    # execute(text, params), not bindparams: scope_ids has to arrive as an
+    # array for `= ANY(...)`.
+    rows = (await session.execute(text(query), params)).all()
     ids = [r.id for r in rows]
     items_by_order: dict = {}
     if ids:
@@ -371,6 +388,40 @@ async def place_order(
     return _to_order_response(result, amount_paid=amount_paid)
 
 
+
+async def _order_creator_filter(session, current_user, dealer_id: uuid.UUID):
+    """Which creators' orders this caller may see for this dealer.
+
+    Returns None for "no restriction".
+
+    An officer who is NOT assigned to the dealer is not refused - they
+    still placed some of these orders, and an order you raised yourself
+    is yours to look at. They see exactly those. A 403 here would hide
+    an officer's own work from them, which is what the first version of
+    this did.
+    """
+    row = (
+        await session.execute(
+            text("SELECT assigned_sales_officer_id AS officer_id FROM dealers WHERE id = :d"),
+            {"d": dealer_id},
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dealer not found.")
+
+    if sees_all_officers(current_user):
+        return None
+    if row.officer_id is not None and await can_view_officer(session, current_user, row.officer_id):
+        # The dealer is theirs, or belongs to someone in their line: the
+        # whole order book for this dealer is in scope.
+        return None
+
+    # Otherwise: only orders raised by people they can see. For an
+    # ordinary officer that is themselves; for a manager, their line.
+    allowed = await visible_officer_ids(session, current_user)
+    return [current_user.user_id] if allowed is None else sorted(allowed)
+
+
 @router.get("/{dealer_id}/orders", response_model=list[DealerOrderResponse])
 async def list_orders(
     dealer_id: uuid.UUID,
@@ -381,12 +432,16 @@ async def list_orders(
     # (section 5) - this was a real pre-existing gap, not a change the
     # spec asked for directly, but the dealer profile it's building
     # toward can't work without it.
-    _access: Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER, Role.FIELD_OFFICER))],
+    current_user: CurrentUser,
     status_filter: Optional[str] = None,
     limit: int = 50,
     offset: int = 0,
 ) -> list[DealerOrderResponse]:
-    result = await use_case.list_dealer_orders(dealer_id=dealer_id, status=status_filter, limit=limit, offset=offset)
+    creator_ids = await _order_creator_filter(session, current_user, dealer_id)
+    result = await use_case.list_dealer_orders(
+        dealer_id=dealer_id, status=status_filter, limit=limit, offset=offset,
+        creator_ids=creator_ids,
+    )
     paid_by_order = await _paid_amounts_by_order(session, [o.id for o in result])
     return [_to_order_response(o, amount_paid=paid_by_order.get(o.id, 0.0)) for o in result]
 
@@ -457,7 +512,7 @@ def _payment_status(total_amount: float, amount_paid: float, deadline) -> str:
         return "paid"
     if not deadline:
         return "upcoming"
-    today = date.today()
+    today = company_today()
     if deadline < today:
         return "overdue"
     if deadline == today:

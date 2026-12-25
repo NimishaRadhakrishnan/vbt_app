@@ -18,7 +18,14 @@ from app.core.container import get_user_repository, get_password_hasher
 from app.infrastructure.database.session import get_db_session
 from app.infrastructure.audit.audit_log import write_audit_log
 from app.presentation.api.v1.dependencies import CurrentUser, require_role
+from app.application.services.officer_scope import (
+    assert_no_reporting_cycle,
+    can_view_officer,
+    is_admin,
+    direct_report_ids,
+)
 from app.presentation.schemas.user_management_schemas import (
+    AssignedOfficerResponse,
     CreateUserRequest,
     EditUserRequest,
     ResetPasswordRequest,
@@ -119,22 +126,137 @@ async def list_users(
     )
 
 
+_ASSIGNED_OFFICERS_SQL = text(
+    """
+    SELECT u.id, u.full_name, u.employee_id, u.role, u.is_active,
+           EXISTS (
+               SELECT 1 FROM users sub
+               WHERE sub.manager_id = u.id AND sub.is_deleted = false
+           ) AS supervises_others,
+           (
+               SELECT count(*) FROM leave_requests l
+               WHERE l.officer_id = u.id
+                 AND l.status = 'pending'
+                 AND l.is_deleted = false
+           ) AS pending_leave_count
+    FROM users u
+    WHERE u.id = ANY(:ids) AND u.is_deleted = false
+    ORDER BY u.full_name
+    """
+)
+
+
+async def _assigned_officers(
+    session: AsyncSession, supervisor_id: uuid.UUID
+) -> list[AssignedOfficerResponse]:
+    """The team rows for one supervisor.
+
+    Shared by the supervisor's own view and the admin's view of anybody's
+    team. Two copies of this query would be two chances for the pending
+    leave count on one screen to stop matching the other.
+    """
+    report_ids = await direct_report_ids(session, supervisor_id)
+    if not report_ids:
+        return []
+    rows = await session.execute(_ASSIGNED_OFFICERS_SQL, {"ids": report_ids})
+    return [
+        AssignedOfficerResponse(
+            id=row.id,
+            full_name=row.full_name,
+            employee_id=row.employee_id,
+            role=row.role,
+            is_active=row.is_active,
+            supervises_others=row.supervises_others,
+            pending_leave_count=row.pending_leave_count,
+        )
+        for row in rows
+    ]
+
+
+@router.get("/me/assigned-officers", response_model=list[AssignedOfficerResponse])
+async def my_assigned_officers(
+    current_user: CurrentUser,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[AssignedOfficerResponse]:
+    """The officers assigned to the signed-in user.
+
+    Registered BEFORE `GET /{user_id}` on purpose. FastAPI matches routes in
+    declaration order, and `/users/me/...` would otherwise be tried against
+    the `{user_id}` route first and fail UUID parsing with a 422.
+
+    Open to any signed-in user, because the answer is derived from the
+    caller's own id: an officer with nobody reporting to them gets an empty
+    list, which is the correct and complete answer rather than a 403. That
+    also lets the web app decide whether to render the Assigned Officers
+    section from one call, without guessing from the role - which it could
+    no longer do anyway, since sales_officer and field_officer became the
+    same role in October.
+
+    `GET /users` stays admin-only: a supervising officer gets their own team
+    from here, and still cannot enumerate the company.
+    """
+    return await _assigned_officers(session, current_user.user_id)
+
+
+@router.get("/{user_id}/assigned-officers", response_model=list[AssignedOfficerResponse])
+async def assigned_officers_of(
+    user_id: uuid.UUID,
+    _admin_access: _AdminAccess,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> list[AssignedOfficerResponse]:
+    """Who reports to this user - the admin's view of any supervisor's team.
+
+    Admin only. This is the "complete visibility and control over all
+    assignments" half of the requirement: the admin can inspect any
+    supervisor's team without impersonating them.
+    """
+    return await _assigned_officers(session, user_id)
+
+
 @router.get("/{user_id}", response_model=UserResponse)
 async def get_user(
     user_id: uuid.UUID,
     current_user: CurrentUser,
     user_repo: Annotated[UserRepository, Depends(get_user_repository)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> UserResponse:
-    """Single-officer detail — powers the Officer 360 profile's Overview
-    tab. Self-serve for your own record; admin/manager for anyone else."""
-    is_privileged = current_user.role in (Role.ADMIN.value, Role.MANAGER.value)
-    if user_id != current_user.user_id and not is_privileged:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view this profile.")
+    """Single-officer detail — powers the Officer 360 profile's Overview tab.
+
+    Your own record always; otherwise whoever may read that officer, which
+    is their supervisor, an admin, or HR. The check was
+    `role in (ADMIN, MANAGER)`, which refused both a supervising officer
+    looking at their own team member and HR doing the monitoring job the
+    role exists for.
+
+    SENSITIVE FIELDS ARE REDACTED FOR EVERYONE BUT AN ADMIN
+    -------------------------------------------------------
+    `UserResponse` carries `device_id`, the login-failure counters and the
+    password-change audit. Attendance check-in is bound to the device id,
+    so handing it to every supervisor and to HR weakens the control
+    attendance integrity rests on - and it is the reason `GET /users` is
+    admin-only in the first place. Widening who may open a profile must not
+    quietly widen what a profile shows.
+    """
+    if not await can_view_officer(session, current_user, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This officer is not assigned to you, so you cannot view their profile.",
+        )
 
     user = await user_repo.get_by_id(user_id)
     if not user:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    return _to_response(user)
+
+    response = _to_response(user)
+    if not is_admin(current_user) and user_id != current_user.user_id:
+        response = response.model_copy(update={
+            "device_id": None,
+            "failed_logins": 0,
+            "failed_logins_today": 0,
+            "password_changed_by": None,
+            "password_changed_by_name": None,
+        })
+    return response
 
 
 PLACEHOLDER_EMAIL_DOMAIN = "noemail.vbt.local"
@@ -196,10 +318,16 @@ async def edit_user(
     _current_user: CurrentUser,
     _admin_access: _AdminAccess,
     user_repo: Annotated[UserRepository, Depends(get_user_repository)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> UserResponse:
     user = await user_repo.get_by_id(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+
+    # Edit writes manager_id too, so it needs the same cycle guard as the
+    # assignments endpoint. Guarding only one of the two write paths is how
+    # a rule gets bypassed by whichever screen the admin happens to use.
+    await assert_no_reporting_cycle(session, user_id, payload.manager_id)
     
     # No email in the payload = leave the account's email exactly as it is.
     if payload.email:
@@ -307,6 +435,12 @@ async def assign_user_details(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     
+    # Refuse a reporting line that loops back on itself before writing
+    # anything. Assigning a supervisor under one of their own officers makes
+    # each the other's "team", so each can read the other's data and neither
+    # has anybody above them. See assert_no_reporting_cycle.
+    await assert_no_reporting_cycle(session, user_id, payload.manager_id)
+
     # 1. Update manager and device mapping on user
     user.manager_id = payload.manager_id
     user.device_id = payload.device_id

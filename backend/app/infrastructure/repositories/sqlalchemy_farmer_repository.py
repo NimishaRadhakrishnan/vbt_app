@@ -12,6 +12,7 @@ from geoalchemy2.shape import to_shape
 from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.infrastructure.database.date_ranges import apply_created_at_range
 from app.domain.entities.farmer import Farmer
 from app.domain.repositories.farmer_repository import FarmerRepository
 from app.infrastructure.database.models.farmer_model import FarmerModel
@@ -122,10 +123,7 @@ class SQLAlchemyFarmerRepository(FarmerRepository):
             query = query.where(FarmerModel.district.ilike(f"%{district}%"))
         if crop:
             query = query.where(FarmerModel.crop.ilike(f"%{crop}%"))
-        if date_from:
-            query = query.where(FarmerModel.created_at >= datetime.combine(date_from, time.min))
-        if date_to:
-            query = query.where(FarmerModel.created_at <= datetime.combine(date_to, time.max))
+        query = apply_created_at_range(query, FarmerModel.created_at, date_from, date_to)
         result = await self._session.execute(
             query.order_by(FarmerModel.created_at.desc()).limit(limit).offset(offset)
         )

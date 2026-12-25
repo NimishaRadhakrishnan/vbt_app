@@ -38,6 +38,10 @@ class TaskStatusUpdateRequest(BaseModel):
     proof_photo_url: Optional[str] = None
     proof_gps_lat: Optional[float] = None
     proof_gps_lng: Optional[float] = None
+    #: Required when status == "cancelled" (rule b). Enforced in the
+    #: router rather than here, because it depends on another field's
+    #: value and the router already owns the who-may-cancel decision.
+    cancellation_reason: Optional[str] = None
 
 
 class TaskReviewRequest(BaseModel):

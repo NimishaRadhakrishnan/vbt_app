@@ -6,8 +6,9 @@ from __future__ import annotations
 from typing import Optional
 
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
+from app.infrastructure.config.company_time import company_today
 from app.domain.entities.attendance import Attendance
 from app.domain.repositories.attendance_repository import AttendanceRepository
 from app.domain.repositories.user_repository import UserRepository
@@ -33,7 +34,7 @@ class AttendanceUseCase:
         is_gps_disabled: bool = False,
     ) -> Attendance:
         # Enforce single daily check-in
-        today = date.today()
+        today = company_today()
         existing = await self._attendance_repository.get_by_user_and_date(user_id, today)
         if existing:
             if existing.check_out_time is None:
@@ -63,8 +64,21 @@ class AttendanceUseCase:
         return await self._attendance_repository.add(attendance)
 
     async def check_out(self, user_id: uuid.UUID, lat: float, lng: float) -> Attendance:
-        today = date.today()
+        # Deliberately NOT just today's row. A shift that runs past midnight
+        # IST belongs to the previous company day, and the officer closing it
+        # at 00:30 has no row for the day it now is. The old code reached that
+        # row only by accident - it used the server's UTC date, which still
+        # reads as yesterday until 05:30 IST and then stops working. So look
+        # at today first, and fall back to yesterday only while that day's
+        # session is still open.
+        today = company_today()
         attendance = await self._attendance_repository.get_by_user_and_date(user_id, today)
+        if attendance is None or attendance.check_out_time:
+            previous = await self._attendance_repository.get_by_user_and_date(
+                user_id, today - timedelta(days=1)
+            )
+            if previous is not None and not previous.check_out_time:
+                attendance = previous
         if not attendance:
             raise BusinessRuleViolationException("No active check-in session found for today.")
         if attendance.check_out_time:
@@ -74,7 +88,7 @@ class AttendanceUseCase:
         return await self._attendance_repository.update(attendance)
 
     async def get_today_status(self, user_id: uuid.UUID) -> Optional[Attendance]:
-        return await self._attendance_repository.get_by_user_and_date(user_id, date.today())
+        return await self._attendance_repository.get_by_user_and_date(user_id, company_today())
 
     async def list_by_date(self, date_val: date, limit: int = 100, offset: int = 0) -> list[Attendance]:
         return await self._attendance_repository.list_by_date(date_val, limit=limit, offset=offset)

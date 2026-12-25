@@ -14,6 +14,7 @@ from geoalchemy2.shape import to_shape
 from sqlalchemy import select, func, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.infrastructure.database.date_ranges import apply_created_at_range
 from app.domain.entities.dealer import Dealer, Product, DealerStock, DealerOrder, OrderItem, StockMovement
 from app.domain.repositories.dealer_repository import DealerRepository
 from app.domain.services.pricing import (
@@ -190,10 +191,7 @@ class SQLAlchemyDealerRepository(DealerRepository):
             query = query.where(DealerModel.taluk.ilike(f"%{taluk}%"))
         if status:
             query = query.where(DealerModel.status == status)
-        if date_from:
-            query = query.where(DealerModel.created_at >= datetime.combine(date_from, time.min))
-        if date_to:
-            query = query.where(DealerModel.created_at <= datetime.combine(date_to, time.max))
+        query = apply_created_at_range(query, DealerModel.created_at, date_from, date_to)
         result = await self._session.execute(
             query.order_by(DealerModel.created_at.desc()).limit(limit).offset(offset)
         )
@@ -483,12 +481,16 @@ class SQLAlchemyDealerRepository(DealerRepository):
         await self._session.refresh(model)
         return self._to_order_entity(model)
 
-    async def list_orders(self, *, dealer_id: Optional[uuid.UUID] = None, status: Optional[str] = None, limit: int = 50, offset: int = 0) -> list[DealerOrder]:
+    async def list_orders(self, *, dealer_id: Optional[uuid.UUID] = None, status: Optional[str] = None, limit: int = 50, offset: int = 0, creator_ids: Optional[list[uuid.UUID]] = None) -> list[DealerOrder]:
         query = select(DealerOrderModel)
         if dealer_id:
             query = query.where(DealerOrderModel.dealer_id == dealer_id)
         if status:
             query = query.where(DealerOrderModel.status == status)
+        if creator_ids is not None:
+            # None means unrestricted; an EMPTY list means nothing, and
+            # must stay empty rather than quietly matching everything.
+            query = query.where(DealerOrderModel.created_by.in_(creator_ids))
         result = await self._session.execute(
             query.order_by(DealerOrderModel.created_at.desc()).limit(limit).offset(offset)
         )

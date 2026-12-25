@@ -16,6 +16,26 @@ class LeaveRequestDecision(BaseModel):
     decision_notes: Optional[str] = None
 
 
+class LeaveApprovalHistoryEntry(BaseModel):
+    """One decision taken on a leave request.
+
+    The requirement is an approval history "with approver ID, date, status
+    and remarks", so all four are here. `decided_by_name` rides alongside
+    the id because a screen showing a bare UUID as the approver is not an
+    audit trail anybody can read.
+    """
+
+    id: uuid.UUID
+    leave_request_id: uuid.UUID
+    status: str
+    decided_by: uuid.UUID
+    decided_by_name: Optional[str] = None
+    decided_by_role: Optional[str] = None
+    decided_at: datetime
+    remarks: Optional[str] = None
+    is_override: bool = False
+
+
 class LeaveRequestResponse(BaseModel):
     id: uuid.UUID
     officer_id: uuid.UUID

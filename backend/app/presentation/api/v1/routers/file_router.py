@@ -50,6 +50,7 @@ from app.domain.exceptions.domain_exceptions import InvalidTokenException
 from app.infrastructure.config.settings import Settings, get_settings
 from app.infrastructure.database.session import get_db_session
 from app.infrastructure.security.jwt_token_service import JWTTokenService
+from app.application.services.officer_scope import can_view_officer, sees_all_officers
 from app.infrastructure.storage.local_file_storage import UPLOAD_DIR, get_file_owner
 
 router = APIRouter(prefix="/files", tags=["files"])
@@ -69,11 +70,23 @@ async def get_file(
     except InvalidTokenException:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token.")
 
-    is_privileged = claims.role in ("admin", "manager")
-    if not is_privileged:
-        owner_id = await get_file_owner(filename, session)
-        if owner_id is None or owner_id != claims.user_id:
+    # Was `claims.role in ("admin", "manager")`, which let ANY manager
+    # fetch ANY file in the system - visit photos, odometer shots, proof
+    # images - including those belonging to officers in other managers'
+    # teams. A role is not a scope. It also excluded HR, which does read
+    # the whole company.
+    #
+    # can_view_officer takes anything with .user_id and .role, which the
+    # token claims provide, so no extra lookup is needed for admin or HR.
+    owner_id = await get_file_owner(filename, session)
+    if owner_id is None:
+        # Untracked file: no owner to compare against, so it cannot be
+        # shown to be in scope. Admins and HR still pass, because they
+        # read the whole company by definition.
+        if not sees_all_officers(claims):
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view this file.")
+    elif not await can_view_officer(session, claims, owner_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view this file.")
 
     # Defense in depth: even though a non-privileged caller only ever
     # reaches this line after filename matched a real file_uploads row,

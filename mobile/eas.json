@@ -37,6 +37,18 @@
       "env": {
         "EXPO_PUBLIC_API_URL": "https://app.vishakanbiotech.com/api/v1"
       }
+    },
+    "play": {
+      "distribution": "store",
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://app.vishakanbiotech.com/api/v1"
+      }
     }
+  },
+  "submit": {
+    "production": {}
   }
 }

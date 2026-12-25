@@ -105,7 +105,7 @@ def _num(v: Any) -> Optional[Decimal]:
     try:
         return Decimal(str(v).replace(",", "").strip())
     except InvalidOperation:
-        raise ValueError(f"'{v}' is not a number")
+        raise adm.KpiAdminError(f"'{v}' is not a number")
 
 
 async def _by_employee(s: AsyncSession) -> dict[str, dict]:
@@ -123,11 +123,11 @@ async def import_goals(s: AsyncSession, user_id: uuid.UUID, data: bytes, dry_run
         try:
             o = officers.get(str(emp or "").strip().lower())
             if not o:
-                raise ValueError("Employee ID not found among active field officers")
+                raise adm.KpiAdminError("Employee ID not found among active field officers")
             if code not in valid_items:
-                raise ValueError(f"'{code}' is not a goal item")
+                raise adm.KpiAdminError(f"'{code}' is not a goal item")
             if not adm._item_applies(code, o["work_mode"]):
-                raise ValueError(f"{o['name']} works in {o['work_mode']} mode - this item does not apply")
+                raise adm.KpiAdminError(f"{o['name']} works in {o['work_mode']} mode - this item does not apply")
             y, m = int(year), int(month)
             val = _num(goal)
             entry["officer"] = o["name"]
@@ -167,7 +167,7 @@ async def import_sales(s: AsyncSession, user_id: uuid.UUID, data: bytes, dry_run
         try:
             o = officers.get(str(emp or "").strip().lower())
             if not o:
-                raise ValueError("Employee ID not found among active field officers")
+                raise adm.KpiAdminError("Employee ID not found among active field officers")
             y, m = int(year), int(month)
             s_val, c_val = _num(sales), _num(coll)
             entry["officer"] = o["name"]
@@ -176,7 +176,7 @@ async def import_sales(s: AsyncSession, user_id: uuid.UUID, data: bytes, dry_run
                 out.append(entry)
                 continue
             if s_val is None or c_val is None:
-                raise ValueError("Enter both Sales and Money collected (use 0 if nothing)")
+                raise adm.KpiAdminError("Enter both Sales and Money collected (use 0 if nothing)")
             adm.to_storage("sales_done", s_val)
             adm.to_storage("money_collected", c_val)
             cur = next((f for f in await adm.get_sales_figures(s, y, m) if f["officer_id"] == o["id"]), None)

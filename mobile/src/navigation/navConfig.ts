@@ -10,7 +10,7 @@
  * dead entry. Old names stay in `aliases` for one release (search + hints).
  */
 
-export type NavRole = 'admin' | 'manager' | 'field_officer';
+export type NavRole = 'admin' | 'hr' | 'manager' | 'field_officer';
 
 export interface NavTab {
   id: string;
@@ -30,6 +30,14 @@ export interface NavSection {
 const ALL: NavRole[] = ['admin', 'manager', 'field_officer'];
 const OVERSIGHT: NavRole[] = ['admin', 'manager'];
 const OFFICERS: NavRole[] = ['field_officer'];
+
+// Mirrors frontend/lib/navigation.ts. HR is deliberately NOT folded into
+// OVERSIGHT: that set carries stock issuing, closure review and the report
+// generator, and HR holds no authority anywhere (officer_scope's
+// can_supervise_officer returns False for HR by design). HR reads
+// everybody and acts on nobody, so it gets the two monitoring screens and
+// nothing else.
+const HR_MONITORING: NavRole[] = ['admin', 'hr'];
 
 export const NAV_SECTIONS: NavSection[] = [
   {
@@ -95,12 +103,25 @@ export const NAV_SECTIONS: NavSection[] = [
     ],
   },
   {
+    id: 'hr',
+    label: 'HR',
+    icon: 'id-card-outline',
+    tabs: [
+      // Both reuse the existing admin screens rather than duplicating
+      // them: AdminLiveMapScreen reads /location/active and
+      // AdminAttendanceScreen reads /attendance + /attendance/roster-status,
+      // all three of which already admit HR server-side via TeamAccess.
+      { id: 'hr-live', label: 'Live Location', aliases: ['Officer monitoring', 'Live map', 'HR Dashboard'], roles: HR_MONITORING, ready: true },
+      { id: 'hr-attendance', label: 'Attendance', aliases: ['Attendance Log', 'Monthly attendance'], roles: HR_MONITORING, ready: true },
+    ],
+  },
+  {
     id: 'library',
     label: 'Library',
     icon: 'book-outline',
     tabs: [
-      { id: 'knowledge', label: 'Knowledge', aliases: ['Knowledge Base'], roles: ALL, ready: true },
-      { id: 'policies', label: 'Policies', aliases: ['HR Policies'], roles: ALL, ready: true },
+      { id: 'knowledge', label: 'Knowledge', aliases: ['Knowledge Base'], roles: [...ALL, 'hr'], ready: true },
+      { id: 'policies', label: 'Policies', aliases: ['HR Policies'], roles: [...ALL, 'hr'], ready: true },
       { id: 'reports', label: 'Reports', aliases: ['Reports Generator'], roles: OVERSIGHT, ready: true },
     ],
   },

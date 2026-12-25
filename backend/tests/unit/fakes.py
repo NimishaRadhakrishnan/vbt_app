@@ -95,5 +95,9 @@ class FakeTokenService(TokenService):
         user_id, role = entry
         return await self.issue_token_pair(user_id, role)
 
+    async def identify_refresh_token(self, refresh_token: str) -> Optional[uuid.UUID]:
+        entry = self._refresh_store.get(refresh_token)
+        return None if entry is None else entry[0]
+
     async def revoke_refresh_token(self, refresh_token: str) -> None:
         self._refresh_store.pop(refresh_token, None)

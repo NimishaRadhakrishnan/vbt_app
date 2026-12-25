@@ -7,6 +7,14 @@ import { apiFetch } from "@/lib/api/client";
 import { useAuth } from "@/lib/auth-context";
 import SectionTabs, { usePageTab, rememberPageTab } from "@/components/SectionTabs";
 
+// Quantities offered in the allocation dropdown, in "Nos." (whole packs).
+//
+// A dropdown on its own would cap what an admin can issue: the day somebody
+// needs 137 units, a fixed list stops them and there is no way round it. So
+// the last entry switches the cell to a free number box. The presets cover
+// the ordinary cases and typing stays available for the rest.
+const QUANTITY_PRESETS = [1, 2, 3, 4, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100];
+
 type Product = { id: string; name: string; sku_code: string; unit: string; is_active: boolean };
 type User = { id: string; full_name: string; employee_id: string; role: string; email: string };
 type ReconRow = { officer_id: string; officer_name: string; product_id: string; product_name: string; allocated: number; trial_given: number; sold: number; other: number; on_hand: number; };
@@ -29,6 +37,9 @@ export default function AdminStockPage() {
   // Issue Stock state
   const [selectedOfficer, setSelectedOfficer] = useState("");
   const [issueInputs, setIssueInputs] = useState<Record<string, string>>({});
+  // Products the admin has switched to free typing, so a quantity outside
+  // the preset list is still reachable. See QUANTITY_PRESETS below.
+  const [customQty, setCustomQty] = useState<Record<string, boolean>>({});
   const [productSearch, setProductSearch] = useState("");
   const [uploading, setUploading] = useState(false);
   const [uploadPreview, setUploadPreview] = useState<any[]>([]);
@@ -234,7 +245,58 @@ export default function AdminStockPage() {
                     <tr key={p.id} className={`border-b ${parseFloat(issueInputs[p.id] || "0") > 0 ? "bg-green-50" : ""}`}>
                       <td className="p-3">{p.name} ({p.sku_code})</td>
                       <td className="p-3">
-                        <input type="number" min="0" className="border rounded p-1 w-24" value={issueInputs[p.id] || ""} onChange={e => setIssueInputs({...issueInputs, [p.id]: e.target.value})} />
+                        {customQty[p.id] ? (
+                          <span className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min="0"
+                              autoFocus
+                              aria-label={`Quantity for ${p.name}`}
+                              className="border rounded p-1 w-20"
+                              value={issueInputs[p.id] || ""}
+                              onChange={e => setIssueInputs({ ...issueInputs, [p.id]: e.target.value })}
+                            />
+                            <button
+                              type="button"
+                              className="text-xs text-slate-500 hover:text-slate-800 underline"
+                              onClick={() => {
+                                setCustomQty({ ...customQty, [p.id]: false });
+                                const n = { ...issueInputs }; delete n[p.id]; setIssueInputs(n);
+                              }}
+                            >list</button>
+                          </span>
+                        ) : (
+                          <select
+                            aria-label={`Quantity for ${p.name}`}
+                            className="border rounded p-1 w-24 bg-white"
+                            value={issueInputs[p.id] || ""}
+                            onChange={e => {
+                              const v = e.target.value;
+                              if (v === "__custom__") {
+                                setCustomQty({ ...customQty, [p.id]: true });
+                                const n = { ...issueInputs }; delete n[p.id]; setIssueInputs(n);
+                                return;
+                              }
+                              if (v === "") {
+                                const n = { ...issueInputs }; delete n[p.id]; setIssueInputs(n);
+                                return;
+                              }
+                              setIssueInputs({ ...issueInputs, [p.id]: v });
+                            }}
+                          >
+                            <option value="">—</option>
+                            {QUANTITY_PRESETS.map(q => (
+                              <option key={q} value={String(q)}>{q}</option>
+                            ))}
+                            {/* A quantity already typed that is not in the list
+                                must still appear, or re-rendering would silently
+                                reset the cell to "—" and drop it from the batch. */}
+                            {issueInputs[p.id] && !QUANTITY_PRESETS.includes(Number(issueInputs[p.id])) && (
+                              <option value={issueInputs[p.id]}>{issueInputs[p.id]}</option>
+                            )}
+                            <option value="__custom__">Other…</option>
+                          </select>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -266,7 +328,10 @@ export default function AdminStockPage() {
                         <span className="flex items-center gap-2 shrink-0">
                           <b>{issueInputs[p.id]}</b>
                           <button
-                            onClick={() => { const n = { ...issueInputs }; delete n[p.id]; setIssueInputs(n); }}
+                            onClick={() => {
+                              const n = { ...issueInputs }; delete n[p.id]; setIssueInputs(n);
+                              const c = { ...customQty }; delete c[p.id]; setCustomQty(c);
+                            }}
                             className="text-slate-400 hover:text-red-600"
                             aria-label={`Remove ${p.name}`}
                           >✕</button>

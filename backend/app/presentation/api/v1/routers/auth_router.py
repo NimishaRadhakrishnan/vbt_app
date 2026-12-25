@@ -36,6 +36,10 @@ from app.domain.value_objects.role import Role
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 from app.application.services.emergency_override_service import is_override_active
 from app.infrastructure.config.company_time import (
     company_today, is_after_working_hours, is_company_working_day,
@@ -200,8 +204,53 @@ async def logout(
     # already expired - locking them out of signing out entirely.
     if current_user is not None:
         await _enforce_day_closure_before_logout(session, current_user)
+
+    # Resolve the owner BEFORE revoking, because revoking destroys the only
+    # record of who this token belonged to.
+    #
+    # current_user alone was not enough. The access token lives 15 minutes,
+    # so a phone that has been in a pocket since the morning signs out with
+    # an expired one and arrives here with current_user=None - which is the
+    # ordinary case, not the edge case. Keying the cleanup off current_user
+    # meant push tokens were released only for sessions fresh enough not to
+    # need it.
+    signing_out = current_user.user_id if current_user is not None else None
+    if signing_out is None:
+        signing_out = await token_service.identify_refresh_token(payload.refresh_token)
+
     await token_service.revoke_refresh_token(payload.refresh_token)
+
+    if signing_out is not None:
+        await _release_push_tokens(session, signing_out)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+async def _release_push_tokens(session: AsyncSession, user_id) -> None:
+    """Stop sending this officer's reminders to a device they signed out of.
+
+    Nothing deleted from push_token before this, so a registration survived
+    sign-out forever. It has not bitten yet only because the app has no push
+    support to register one - which is exactly why it is worth closing now,
+    rather than discovering it the week reminders go live.
+
+    Deletes every token for the officer rather than only this device's. One
+    officer, one company phone is the deployment; if that ever changes, this
+    becomes "signing out of one phone silences the other", and it should
+    take the device's token in the request body instead. Registration
+    already handles the shared-phone case from the other direction:
+    register_token reassigns a token to whoever signs in next.
+
+    Best-effort. A failure here must not turn a successful sign-out into an
+    error, because the refresh token is already revoked by this point.
+    """
+    try:
+        await session.execute(
+            text("DELETE FROM push_token WHERE user_id = :user_id"), {"user_id": user_id}
+        )
+        await session.commit()
+    except Exception:  # noqa: BLE001 - sign-out has already succeeded
+        await session.rollback()
+        logger.warning("push_token_release_failed user_id=%s", user_id, exc_info=True)
 
 
 async def _enforce_day_closure_before_logout(session: AsyncSession, current_user) -> None:

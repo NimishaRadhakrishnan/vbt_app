@@ -254,8 +254,8 @@ class DealerUseCase:
 
         return created_order
 
-    async def list_dealer_orders(self, dealer_id: Optional[uuid.UUID] = None, status: Optional[str] = None, limit: int = 50, offset: int = 0) -> list[DealerOrder]:
-        return await self._dealer_repository.list_orders(dealer_id=dealer_id, status=status, limit=limit, offset=offset)
+    async def list_dealer_orders(self, dealer_id: Optional[uuid.UUID] = None, status: Optional[str] = None, limit: int = 50, offset: int = 0, creator_ids: Optional[list[uuid.UUID]] = None) -> list[DealerOrder]:
+        return await self._dealer_repository.list_orders(dealer_id=dealer_id, status=status, limit=limit, offset=offset, creator_ids=creator_ids)
 
     async def list_products(self) -> list[Product]:
         return await self._dealer_repository.list_products()

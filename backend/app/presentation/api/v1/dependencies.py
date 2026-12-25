@@ -15,11 +15,19 @@ from typing import Annotated, Optional
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.application.dto.auth_dto import CurrentUserOutput
+from app.application.services.officer_scope import (
+    is_admin,
+    is_supervisor,
+    sees_all_officers,
+)
 from app.application.use_cases.auth.get_current_user import GetCurrentUserUseCase
 from app.core.container import get_current_user_use_case
 from app.domain.exceptions.domain_exceptions import InsufficientPermissionsException
 from app.domain.value_objects.role import Role
+from app.infrastructure.database.session import get_db_session
 
 # auto_error=False, deliberately.
 #
@@ -60,6 +68,45 @@ def require_role(*allowed_roles: Role):
         return current_user
 
     return _guard
+
+
+async def require_team_access(
+    current_user: CurrentUser,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> CurrentUserOutput:
+    """Admit an admin, or anybody who has officers reporting to them.
+
+    `require_role(Role.ADMIN, Role.MANAGER)` cannot express this. It tests
+    the role string, and a supervisor is defined by having a team, not by
+    the name of their role - so an officer given four officers to supervise
+    failed every one of those guards and saw nothing of their own team.
+
+    That distinction matters more here than it would have in September: the
+    `sales_officer` role was merged into `field_officer` in October, so a
+    senior officer supervising a territory now holds exactly the same role
+    string as the newest recruit. There is no role left that means
+    "supervisor", which is precisely why this asks the reporting line.
+
+    This gate decides only whether the caller supervises *somebody*. Which
+    officers they may actually read is still
+    `officer_scope.visible_officer_ids`, applied inside the endpoint. A
+    guard answering both at once would let a supervisor through the door
+    and then show them everyone.
+    """
+    # Admin and HR both read the whole company, so both are admitted here
+    # and `visible_officer_ids` returns None for them - no filter. HR is
+    # admitted for monitoring only; it holds no authority anywhere, which
+    # is enforced by `can_supervise_officer`, not by this gate.
+    if sees_all_officers(current_user):
+        return current_user
+    if await is_supervisor(session, current_user.user_id):
+        return current_user
+    raise InsufficientPermissionsException(
+        required_role="a supervisor with officers assigned, an administrator, or HR"
+    )
+
+
+TeamAccess = Annotated[CurrentUserOutput, Depends(require_team_access)]
 
 
 async def get_current_user_optional(

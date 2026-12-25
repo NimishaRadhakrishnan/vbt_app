@@ -24,10 +24,15 @@ from typing import Annotated, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.engine import Row
 
+from app.infrastructure.config.company_time import company_today
 from app.application.services.activity_aggregation_service import ActivityAggregationService
 from app.core.container import get_activity_aggregation_service
 from app.domain.value_objects.role import Role
-from app.presentation.api.v1.dependencies import CurrentUser, require_role
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.application.services.officer_scope import visible_officer_ids
+from app.infrastructure.database.session import get_db_session
+from app.presentation.api.v1.dependencies import CurrentUser, TeamAccess, require_role
 from app.presentation.schemas.productivity_schemas import ProductivitySummary
 
 router = APIRouter(prefix="/productivity", tags=["productivity"])
@@ -87,7 +92,7 @@ async def get_my_productivity(
     if period not in _VALID_PERIODS:
         raise HTTPException(status_code=400, detail=f"period must be one of {_VALID_PERIODS}")
 
-    today = date.today()
+    today = company_today()
     period_start, period_end = _period_bounds(period, today)
     
     # Calculate previous period bounds
@@ -146,29 +151,47 @@ async def get_my_productivity(
 
 @router.get("", response_model=list[ProductivitySummary])
 async def list_productivity(
-    _current_user: Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: TeamAccess,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
     service: Annotated[ActivityAggregationService, Depends(get_activity_aggregation_service)],
     period: str = "weekly",
     officer_id: Optional[uuid.UUID] = None,
     manager_id: Optional[uuid.UUID] = None,
 ) -> list[ProductivitySummary]:
+    """Productivity, targets and achievements for the caller's team.
+
+    The scoping here was `if role == "manager": scope to their own direct
+    reports`. Two problems. It keyed on the role name, so a supervising
+    officer got no team at all - and since the October role merge there is
+    no role that means "supervisor", so that branch can no longer identify
+    one even in principle. And `manager_id` matches only *direct* reports,
+    so a manager above two supervisors saw the two supervisors and none of
+    the eight officers under them - the people the screen is about.
+    """
     if period not in _VALID_PERIODS:
         raise HTTPException(status_code=400, detail=f"period must be one of {_VALID_PERIODS}")
 
-    period_start, period_end = _period_bounds(period, date.today())
+    period_start, period_end = _period_bounds(period, company_today())
 
-    # Enforce manager role filter if they are a manager
-    effective_manager_id: Optional[uuid.UUID] = None
-    if getattr(_current_user, "role", None) == "manager":
-        effective_manager_id = _current_user.user_id
-    elif manager_id:
-        effective_manager_id = manager_id
+    allowed = await visible_officer_ids(session, current_user)
 
+    # A request for one officer is checked rather than silently rescoped.
+    if officer_id is not None and allowed is not None and officer_id not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This officer is not assigned to you, so you cannot view their productivity.",
+        )
+
+    # `manager_id` stays as an admin convenience - "show me this
+    # supervisor's direct reports". A non-admin passing it still gets their
+    # own scope applied underneath, so it can only narrow what they already
+    # see, never widen it.
     rows = await service.get_officer_activity_summary(
         period_start,
         period_end,
         user_id=officer_id,
-        manager_id=effective_manager_id,
+        manager_id=manager_id,
+        officer_ids=None if allowed is None else sorted(allowed),
         order_by_name=True,
     )
     return [_row_to_summary(row, period, period_start, period_end) for row in rows]

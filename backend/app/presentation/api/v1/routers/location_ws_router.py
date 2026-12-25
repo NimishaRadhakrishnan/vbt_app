@@ -28,15 +28,20 @@ Two bugs fixed here, not just the missing role check:
 from __future__ import annotations
 
 import asyncio
+import json
+import time
+import uuid
 import logging
-from typing import Annotated
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
 from redis.asyncio import Redis
 
 from app.core.container import get_redis
 from app.domain.exceptions.domain_exceptions import InvalidTokenException
+from app.application.services.officer_scope import is_supervisor, team_ids
 from app.domain.value_objects.role import Role
+from app.infrastructure.database.session import AsyncSessionLocal
 from app.infrastructure.cache.redis_client import get_redis_client
 from app.infrastructure.config.settings import Settings, get_settings
 from app.infrastructure.security.jwt_token_service import JWTTokenService
@@ -47,7 +52,8 @@ logger = logging.getLogger(__name__)
 
 location_ws_manager = ConnectionManager()
 
-_ALLOWED_ROLES = {Role.ADMIN.value, Role.MANAGER.value}
+# How long a connection may reuse a cached team list. See write_to_ws.
+_TEAM_REFRESH_SECONDS = 30.0
 
 
 @router.websocket("/locations")
@@ -65,12 +71,24 @@ async def websocket_locations(
         await websocket.close(code=1008)
         return
 
-    if claims.role not in _ALLOWED_ROLES:
-        # Field/Sales Officers still submit their own location pings via
-        # the REST endpoints elsewhere - they just don't get the "see
-        # everyone's live position" feed this socket streams.
-        await websocket.close(code=1008)
-        return
+    # Admission: an admin, or anybody who actually has officers reporting
+    # to them. The role check below cannot express that - and since
+    # sales_officer merged into field_officer in October there is no role
+    # left that means "supervisor", so a senior officer running a territory
+    # holds the same role string as the newest recruit and was refused the
+    # live map of their own team.
+    #
+    # The team is read from the database against the token's subject, not
+    # taken from the token's role claim.
+    viewer_id = uuid.UUID(str(claims.user_id))
+    viewer_is_admin = claims.role == Role.ADMIN.value
+    async with AsyncSessionLocal() as session:
+        if not viewer_is_admin and not await is_supervisor(session, viewer_id):
+            # Officers without a team still submit their own location
+            # pings via the REST endpoints elsewhere - they just don't get
+            # a live feed of anybody else's position.
+            await websocket.close(code=1008)
+            return
 
     await location_ws_manager.connect(websocket)
     redis = get_redis_client()
@@ -87,13 +105,51 @@ async def websocket_locations(
                 pass
 
         async def write_to_ws():
+            """Relay location pings, but only for officers this viewer may see.
+
+            The pings all arrive on one Redis channel, so the filtering has
+            to happen per connection on the way out. Without it this socket
+            hands every connected supervisor the live coordinates of every
+            officer in the company - and it is the live tracking map, so
+            that is the most sensitive feed in the system.
+
+            The team is re-read when it is older than _TEAM_REFRESH_SECONDS
+            rather than once at connect. These sockets stay open as long as
+            the page does, so a set cached for the whole connection would
+            keep streaming an officer's position to a supervisor for hours
+            after the admin moved that officer to another team.
+            """
+            allowed: Optional[set[uuid.UUID]] = None
+            refreshed_at = 0.0
             try:
                 async for message in pubsub.listen():
-                    if message["type"] == "message":
-                        data = message["data"]
-                        if isinstance(data, bytes):
-                            data = data.decode('utf-8')
-                        await websocket.send_text(data)
+                    if message["type"] != "message":
+                        continue
+                    data = message["data"]
+                    if isinstance(data, bytes):
+                        data = data.decode('utf-8')
+
+                    if not viewer_is_admin:
+                        now = time.monotonic()
+                        if allowed is None or now - refreshed_at > _TEAM_REFRESH_SECONDS:
+                            async with AsyncSessionLocal() as scope_session:
+                                allowed = await team_ids(scope_session, viewer_id)
+                            refreshed_at = now
+
+                        try:
+                            officer_id = uuid.UUID(json.loads(data)["officer_id"])
+                        except (ValueError, KeyError, TypeError, json.JSONDecodeError):
+                            # A ping that cannot be attributed to an officer
+                            # cannot be shown to be in scope, so it is
+                            # dropped rather than forwarded. An
+                            # authorization filter fails closed.
+                            logger.warning("location_ping_without_usable_officer_id")
+                            continue
+
+                        if officer_id not in allowed:
+                            continue
+
+                    await websocket.send_text(data)
             except Exception as e:
                 logger.error(f"Error in websocket broadcast: {e}")
 

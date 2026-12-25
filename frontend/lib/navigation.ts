@@ -16,7 +16,7 @@
  * tab; if the API says no, the tab is hidden.
  */
 
-export type NavRole = "admin" | "manager" | "field_officer";
+export type NavRole = "admin" | "hr" | "manager" | "field_officer";
 
 export type NavTarget =
   /** A tab inside /dashboard (state, not URL). */
@@ -44,6 +44,19 @@ export interface NavSection {
 const ALL: NavRole[] = ["admin", "manager", "field_officer"];
 const OVERSIGHT: NavRole[] = ["admin", "manager"];
 const OFFICERS: NavRole[] = ["field_officer"];
+
+// HR is deliberately NOT added to OVERSIGHT.
+//
+// OVERSIGHT carries stock issuing, day-closure review, visit reports and
+// the report generator - all actions, and HR holds no authority anywhere
+// (see officer_scope.can_supervise_officer, which returns False for HR by
+// design). Folding HR into OVERSIGHT would have handed it every one of
+// those screens in exchange for the two it actually needs.
+//
+// Note `navForRole` filters on an exact role match, so before this role
+// existed in NavRole, `navForRole("hr")` returned an empty array and an
+// HR account saw no navigation whatsoever.
+const HR_MONITORING: NavRole[] = ["admin", "hr"];
 
 export const NAV_SECTIONS: NavSection[] = [
   {
@@ -152,11 +165,24 @@ export const NAV_SECTIONS: NavSection[] = [
     ],
   },
   {
+    id: "hr",
+    label: "HR",
+    tabs: [
+      {
+        id: "hr-dashboard",
+        label: "Officer Monitoring",
+        aliases: ["HR Dashboard", "Live location", "Attendance", "Monthly performance"],
+        roles: HR_MONITORING,
+        target: { kind: "route", path: "/dashboard/hr" },
+      },
+    ],
+  },
+  {
     id: "library",
     label: "Library",
     tabs: [
-      { id: "knowledge", label: "Knowledge", aliases: ["Knowledge Base"], roles: ALL, target: { kind: "route", path: "/dashboard/knowledge" } },
-      { id: "policies", label: "Policies", aliases: ["HR Policies"], roles: ALL, target: { kind: "tab", id: "hrpolicy" } },
+      { id: "knowledge", label: "Knowledge", aliases: ["Knowledge Base"], roles: [...ALL, "hr"], target: { kind: "route", path: "/dashboard/knowledge" } },
+      { id: "policies", label: "Policies", aliases: ["HR Policies"], roles: [...ALL, "hr"], target: { kind: "tab", id: "hrpolicy" } },
       { id: "reports", label: "Reports", aliases: ["Reports Generator"], roles: OVERSIGHT, target: { kind: "tab", id: "reports" } },
     ],
   },

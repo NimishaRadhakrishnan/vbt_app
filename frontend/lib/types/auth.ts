@@ -1,6 +1,12 @@
 export type WorkMode = "field" | "sales" | "both";
 
-export type Role = "admin" | "manager" | "field_officer" | "dealer" | "farmer";
+// Mirrors backend/app/domain/value_objects/role.py. "hr" is company-wide
+// monitoring with no administrative authority: it reads every officer's
+// data and can act on none of it (officer_scope.sees_all_officers is true
+// for HR, can_supervise_officer is false). Until it was listed here the
+// role existed in the API and the database but was unrepresentable in the
+// client, so every `role === "hr"` check was a type error.
+export type Role = "admin" | "hr" | "manager" | "field_officer" | "dealer" | "farmer";
 
 export interface RegisterRequest {
   email: string;

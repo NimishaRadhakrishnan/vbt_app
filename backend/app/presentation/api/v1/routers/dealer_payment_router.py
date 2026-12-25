@@ -18,6 +18,7 @@ from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
+from app.infrastructure.config.company_time import company_today
 from app.presentation.schemas.date_validators import validate_not_past
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.domain.value_objects.role import Role
 from app.infrastructure.audit.audit_log import write_audit_log
 from app.infrastructure.database.session import get_db_session
+from app.application.services.order_access import (
+    assert_may_act_on_order,
+    assert_may_see_order,
+)
+from app.application.services.officer_scope import (
+    can_supervise_officer,
+    can_view_officer,
+    is_admin,
+    sees_all_officers,
+)
 from app.presentation.api.v1.dependencies import CurrentUser, require_role
 
 router = APIRouter(prefix="/dealers/orders", tags=["dealer-payments"])
@@ -82,7 +93,7 @@ def _payment_status(total_amount: float, amount_paid: float, deadline) -> str:
         return "paid"
     if not deadline:
         return "upcoming"
-    today = date.today()
+    today = company_today()
     if deadline < today:
         return "overdue"
     if deadline == today:
@@ -97,6 +108,12 @@ async def record_collection(
     current_user: Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER, Role.FIELD_OFFICER))],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> PaymentHistoryItem:
+    # Rule (c): an officer records payments only against orders they can
+    # see in GET /dealers/orders/mine; a manager within their own line;
+    # an admin anywhere. This accepted an order id from any officer and
+    # inserted a financial record attributed to the caller.
+    await assert_may_act_on_order(session, current_user, order_id)
+
     order = await _get_order_totals(session, order_id)
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
@@ -127,7 +144,7 @@ async def record_collection(
             """
         ).bindparams(
             id=payment_id, order_id=order_id, amount=amount_to_record,
-            payment_date=payload.payment_date or date.today(), method=payload.method,
+            payment_date=payload.payment_date or company_today(), method=payload.method,
             reference_number=payload.reference_number, receipt_image_url=payload.receipt_image_url,
             officer_id=current_user.user_id, status=payload.collection_status, remarks=payload.remarks, now=now,
         )
@@ -143,7 +160,7 @@ async def record_collection(
     officer_name = officer_name_row.scalar() or "Unknown"
 
     return PaymentHistoryItem(
-        id=payment_id, amount=amount_to_record, payment_date=payload.payment_date or date.today(),
+        id=payment_id, amount=amount_to_record, payment_date=payload.payment_date or company_today(),
         method=payload.method, reference_number=payload.reference_number, collection_status=payload.collection_status,
         collected_by_name=officer_name, remarks=payload.remarks, created_at=now,
     )
@@ -155,6 +172,16 @@ async def get_payment_history(
     current_user: CurrentUser,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> list[PaymentHistoryItem]:
+    # This took only an order id and returned the whole payment history to
+    # any signed-in user - amounts, dates, methods, reference numbers and
+    # who collected. An officer could walk order ids and read the
+    # company's collections.
+    #
+    # An order belongs to an officer through its dealer
+    # (dealers.assigned_sales_officer_id), falling back to whoever raised
+    # it (dealer_orders.created_by) for a dealer with nobody assigned.
+    await assert_may_see_order(session, current_user, order_id)
+
     result = await session.execute(
         text(
             """
@@ -249,7 +276,12 @@ async def request_deadline_extension(
     if not order:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found.")
 
-    is_privileged = current_user.role in ("admin", "manager")
+    # Rule (c): an officer records payments only against orders they can
+    # see in GET /dealers/orders/mine; a manager within their line; an
+    # admin anywhere. This took an order id from anyone and inserted a
+    # financial record attributed to the caller.
+    await assert_may_act_on_order(session, current_user, order_id)
+
     history_id = uuid.uuid4()
     await session.execute(
         text(
@@ -260,23 +292,31 @@ async def request_deadline_extension(
         ).bindparams(
             id=history_id, order_id=order_id, old=order.payment_deadline, new=payload.new_deadline,
             reason=payload.reason, requested_by=current_user.user_id,
-            approved_by=current_user.user_id if is_privileged else None,
+            # Rule (d): nobody approves their own request. A manager's
+            # own request now waits for an admin exactly like an
+            # officer's. Previously a manager's request approved itself
+            # on the way in, which meant a payment deadline could move
+            # with no second pair of eyes anywhere in the record.
+            approved_by=None,
         )
     )
-    if is_privileged:
-        await session.execute(
-            text("UPDATE dealer_orders SET payment_deadline = :new WHERE id = :id").bindparams(new=payload.new_deadline, id=order_id)
-        )
+    # Rule (d): the deadline changes only after approval. A block here
+    # used to move dealer_orders.payment_deadline immediately whenever a
+    # manager asked, so the request and the decision were the same act.
+    # The only place payment_deadline moves now is approve_deadline_extension.
     await write_audit_log(
         session, user_id=current_user.user_id, event_type="dealer_deadline_change",
-        description=f"{'Changed' if is_privileged else 'Requested change of'} payment deadline for order {order_id}",
-        context_data={"order_id": str(order_id), "old_deadline": str(order.payment_deadline), "new_deadline": str(payload.new_deadline), "applied": is_privileged},
+        description=f"Requested change of payment deadline for order {order_id}",
+        context_data={"order_id": str(order_id), "old_deadline": str(order.payment_deadline), "new_deadline": str(payload.new_deadline), "applied": False},
     )
     await session.commit()
 
     return DeadlineExtensionResponse(
         id=history_id, dealer_order_id=order_id, old_deadline=order.payment_deadline,
-        new_deadline=payload.new_deadline, applied_immediately=is_privileged,
+        # Always False now: a request never applies itself. Kept in the
+        # response so existing clients still parse it, and so the answer
+        # to "did this take effect?" is explicit rather than assumed.
+        new_deadline=payload.new_deadline, applied_immediately=False,
     )
 
 
@@ -287,7 +327,8 @@ async def approve_deadline_extension(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> DeadlineExtensionResponse:
     row = await session.execute(
-        text("SELECT dealer_order_id, old_deadline, new_deadline, approved_by FROM dealer_payment_deadline_history WHERE id = :id")
+        text("SELECT dealer_order_id, old_deadline, new_deadline, approved_by, requested_by "
+             "FROM dealer_payment_deadline_history WHERE id = :id")
         .bindparams(id=history_id)
     )
     record = row.first()
@@ -295,6 +336,24 @@ async def approve_deadline_extension(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Extension request not found.")
     if record.approved_by:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This request was already decided.")
+
+    # Rule (d), in order:
+    #   * nobody approves their own request, except an admin
+    #   * a manager approves only requests from their own reporting line
+    #   * a manager's own request therefore falls to an admin
+    # Before this, any manager could approve any request from any team,
+    # including one they had just raised themselves.
+    if not is_admin(current_user):
+        if record.requested_by == current_user.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You cannot approve your own extension request. An admin must decide it.",
+            )
+        if not await can_supervise_officer(session, current_user, record.requested_by):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This request is from an officer outside your team.",
+            )
 
     await session.execute(
         text("UPDATE dealer_payment_deadline_history SET approved_by = :approver WHERE id = :id")

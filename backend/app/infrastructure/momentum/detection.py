@@ -10,6 +10,7 @@ from typing import Optional
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.infrastructure.config.company_time import company_today
 
 
 async def check_momentum_milestones(
@@ -22,7 +23,7 @@ async def check_momentum_milestones(
     Detects if any personal bests were beaten or badges were earned,
     and inserts them along with a notification.
     """
-    today = dt.date.today()
+    today = company_today()
     start_of_week = today - dt.timedelta(days=today.weekday())
     end_of_week = start_of_week + dt.timedelta(days=6)
 

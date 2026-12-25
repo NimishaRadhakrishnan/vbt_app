@@ -79,7 +79,17 @@ async def main() -> None:
             await session.execute(
                 text(
                     """
-                    INSERT INTO users (id, email, password_hash, full_name, role,
+                    -- The COLUMN is `hashed_password`; `password_hash` is the
+                    -- name of the local variable and the bind parameter.
+                    -- This line said `password_hash` as the column, so
+                    -- creating a NEW admin failed with
+                    --   UndefinedColumnError: column "password_hash" ... does not exist
+                    -- while the UPDATE branch above, which spells the column
+                    -- correctly, worked. So the script appeared to function
+                    -- whenever it was run against an email that already
+                    -- existed, and only ever broke on the one job it is for:
+                    -- bootstrapping the first admin on a fresh database.
+                    INSERT INTO users (id, email, hashed_password, full_name, role,
                                         is_active, employee_id, created_at, updated_at)
                     VALUES (:id, :email, :password_hash, :full_name, 'admin',
                             true, :employee_id, now(), now())

@@ -58,8 +58,18 @@ async def test_full_day_flow_and_admin_downloads(client):
     h, tok = await _login(client, EMAIL)
     ah, atok = await _login(client, "admin@vishakan.com")
     ver = (await client.get("/api/v1/consent/location", headers=h)).json()
-    v = ver.get("current_version") or ver.get("version") or ver.get("disclosure_version") or 1
-    await client.post("/api/v1/consent/location", headers=h, json={"version": v})
+    # `required_version` is what ConsentStatusResponse actually returns.
+    # This used to be a chain of .get() guesses ending in `or 1`, and none
+    # of the three names it guessed exist - so it always accepted version 1
+    # and only worked while 1 happened to be the active disclosure. The day
+    # a v2 was published (202612110001, adding HR to the audience line) the
+    # fallback silently granted consent to the wrong version, check-in was
+    # refused, and the failure surfaced here as an unrelated 403.
+    # Subscript, not .get(): a missing key should fail loudly rather than
+    # resurrect the same silent default.
+    v = ver["required_version"]
+    accepted = await client.post("/api/v1/consent/location", headers=h, json={"version": v})
+    assert accepted.status_code in (200, 201), accepted.text
     body = {"latitude": 11.0, "longitude": 77.0, "device_id": "dev-odo", "is_fake_gps": False, "is_gps_disabled": False}
     # blocked without the morning photo
     r = await client.post("/api/v1/attendance/check-in", headers=h, json=body)

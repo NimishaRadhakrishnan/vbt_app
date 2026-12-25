@@ -241,6 +241,20 @@ function TabBody({ tabId, role, navigation, onDone }: { tabId: string; role: str
       const C = as(AdminLiveMapScreen);
       return <C navigation={navigation} />;
     }
+
+    // HR - the same two screens as Team's Live and Attendance, reached
+    // from the HR section. Separate ids rather than reusing 'live' and
+    // 'attendance' so the HR section lights up its own tab rather than
+    // Team's, and so HR's access can be withdrawn without touching the
+    // Team entries.
+    case 'hr-live': {
+      const C = as(AdminLiveMapScreen);
+      return <C navigation={navigation} />;
+    }
+    case 'hr-attendance': {
+      const C = as(AdminAttendanceScreen);
+      return <C navigation={navigation} />;
+    }
     case 'history': {
       const C = as(AdminLocationHistoryScreen);
       return <C navigation={navigation} />;

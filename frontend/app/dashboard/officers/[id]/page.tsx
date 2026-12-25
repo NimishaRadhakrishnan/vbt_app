@@ -52,7 +52,22 @@ export default function OfficerProfilePage() {
   }, [authLoading, user, router]);
 
   const isSelf = user?.id === officerId;
-  const isPrivileged = user?.role === "admin" || user?.role === "manager";
+  // There is deliberately no `isPrivileged` role check here any more.
+  //
+  // It read `role === "admin" || role === "manager"`, which hid the
+  // momentum and productivity panels from two people entitled to see
+  // them: HR, whose whole job is monitoring, and a supervising
+  // field_officer, who since the October role merge holds the same role
+  // string as the newest recruit. No role string can answer "may this
+  // person see this officer's figures" - only the reporting line can, and
+  // the client does not have it.
+  //
+  // So the request is simply made, and the server - the only place that
+  // knows - decides. A refusal sets `analyticsDenied` below and the panel
+  // explains itself. Guessing here could only ever be wrong in one of two
+  // directions: hiding data from someone allowed it (what happened), or
+  // showing an empty panel to someone who is not (harmless, since the
+  // data never arrives).
 
   const [activeTab, setActiveTab] = useState<TabKey>("overview");
 
@@ -65,6 +80,9 @@ export default function OfficerProfilePage() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  // Set when the server refuses the analytics calls, so the panels can say
+  // so instead of showing a permanently empty chart.
+  const [analyticsDenied, setAnalyticsDenied] = useState(false);
 
   useEffect(() => {
     if (!user || !officerId) return;
@@ -81,8 +99,8 @@ export default function OfficerProfilePage() {
       apiFetch<any[]>(`/tasks?assigned_to=${officerId}`),
       apiFetch<any[]>(`/visits/history?officer_id=${officerId}&limit=30`),
       apiFetch<any[]>(`/attendance/officer/${officerId}?limit=30`),
-      (isSelf || isPrivileged) ? apiFetch<any>(momentumPath) : Promise.resolve(null),
-      (isSelf || isPrivileged) ? apiFetch<any>(productivityPath) : Promise.resolve(null),
+      apiFetch<any>(momentumPath),
+      apiFetch<any>(productivityPath),
     ]).then(([officerRes, tasksRes, visitsRes, attendanceRes, momentumRes, productivityRes]) => {
       if (cancelled) return;
 
@@ -94,6 +112,10 @@ export default function OfficerProfilePage() {
       setAttendance(attendanceRes.status === "fulfilled" ? attendanceRes.value || [] : []);
 
       if (momentumRes.status === "fulfilled") setMomentum(momentumRes.value);
+      // 403 means "not entitled"; anything else is a genuine fault and
+      // must not be reported to the user as a permission problem.
+      const momentumStatus = (momentumRes as any)?.reason?.status;
+      setAnalyticsDenied(momentumRes.status === "rejected" && momentumStatus === 403);
       if (productivityRes.status === "fulfilled") {
         // /productivity (list, admin/manager) returns an array; /productivity/me returns one object.
         const val = productivityRes.value;
@@ -104,7 +126,7 @@ export default function OfficerProfilePage() {
     });
 
     return () => { cancelled = true; };
-  }, [user, officerId, isSelf, isPrivileged]);
+  }, [user, officerId, isSelf]);
 
   // Merged, chronological Activity feed from visits + tasks — no separate
   // "activity log" endpoint exists yet, so this composes from what's
@@ -215,9 +237,9 @@ export default function OfficerProfilePage() {
                     <p className="text-sm font-medium text-slate-700">{momentum.trend_label}</p>
                   </div>
                 )}
-                {!isSelf && !isPrivileged && (
+                {analyticsDenied && (
                   <div className="md:col-span-3 bg-amber-50 border border-amber-100 rounded-xl p-4 text-xs text-amber-700">
-                    Momentum and productivity figures are only shown to the officer themselves, or to an admin/manager.
+                    Momentum and productivity figures are shown to the officer themselves, to their supervisor, and to Admin and HR.
                   </div>
                 )}
               </div>
@@ -362,9 +384,9 @@ export default function OfficerProfilePage() {
             {/* Analytics */}
             {activeTab === "analytics" && (
               <div className="space-y-6">
-                {!isSelf && !isPrivileged ? (
+                {analyticsDenied ? (
                   <div className="bg-white rounded-xl border border-slate-100 p-10 text-center text-sm text-slate-400">
-                    Analytics are only visible to the officer themselves, or to an admin/manager.
+                    Analytics are visible to the officer themselves, to their supervisor, and to Admin and HR.
                   </div>
                 ) : (
                   <>

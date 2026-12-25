@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
@@ -11,6 +11,7 @@ import {
   Pencil,
   Plus,
   RotateCcw,
+  Search,
   Trash2,
   Upload,
   X,
@@ -69,6 +70,12 @@ export default function ProductsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [includeInactive, setIncludeInactive] = useState(true);
+  // Requirement 2 asks for search by name or SKU on the product master.
+  // With 102 products the page was a single unbroken table, and the mobile
+  // Products screen already had this - so web was the side out of step.
+  // Filtered in the browser rather than refetching: the whole master is
+  // already loaded, so this stays instant as you type.
+  const [search, setSearch] = useState("");
 
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [createForm, setCreateForm] = useState<FormState>(EMPTY_FORM);
@@ -94,6 +101,20 @@ export default function ProductsPage() {
       .catch((err) => setError(err.message || "Could not load products."))
       .finally(() => setLoading(false));
   }, [includeInactive]);
+
+  // Name, SKU or category - the same three fields the mobile Products
+  // screen matches on, so a search that finds a product on the phone finds
+  // it here too.
+  const visibleProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return products;
+    return products.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.sku_code || "").toLowerCase().includes(q) ||
+        (p.category || "").toLowerCase().includes(q),
+    );
+  }, [products, search]);
 
   useEffect(() => {
     if (user?.role === "admin") loadProducts();
@@ -218,6 +239,17 @@ export default function ProductsPage() {
       <div className="max-w-6xl mx-auto p-6">
         {error && <div className="bg-red-50 border border-red-200 text-red-700 text-sm rounded-lg p-3 mb-4">{error}</div>}
 
+        <div className="relative mb-4">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search products by name, SKU or category…"
+            aria-label="Search products"
+            className="w-full rounded-lg border border-slate-200 bg-white py-2.5 pl-10 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none"
+          />
+        </div>
+
         <div className="flex items-center justify-between mb-4">
           <label className="flex items-center gap-2 text-sm text-slate-600">
             <input
@@ -331,10 +363,14 @@ export default function ProductsPage() {
             <tbody className="divide-y divide-slate-100">
               {loading ? (
                 <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-400">Loading...</td></tr>
-              ) : products.length === 0 ? (
-                <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-400">No products yet - add one above.</td></tr>
+              ) : visibleProducts.length === 0 ? (
+                <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-400">
+                  {search.trim()
+                    ? `No product matches "${search.trim()}".`
+                    : "No products yet - add one above."}
+                </td></tr>
               ) : (
-                products.map((p) => (
+                visibleProducts.map((p) => (
                   <React.Fragment key={p.id}>
                   <tr className={!p.is_active ? "opacity-50" : ""}>
                     {editingId === p.id ? (

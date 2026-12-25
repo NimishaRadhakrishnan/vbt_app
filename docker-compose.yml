@@ -54,8 +54,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # Was `disable: true`: a dead or wedged scheduler still showed as
+    # "running". Compose does not restart on unhealthy, it only reports.
     healthcheck:
-      disable: true
+      test: ["CMD", "python", "scripts/scheduler_healthcheck.py"]
+      interval: 5m
+      timeout: 30s
+      retries: 2
+      start_period: 2m
     networks:
       - vishakan_ffm_net
 

@@ -27,7 +27,12 @@ from app.infrastructure.config.company_time import (
 from app.infrastructure.config.settings import get_settings
 from app.infrastructure.database.session import AsyncSessionLocal, get_db_session
 from app.infrastructure.websockets.redis_pubsub_broadcaster import RedisPubSubBroadcaster
-from app.presentation.api.v1.dependencies import CurrentUser, require_role
+from app.application.services.officer_scope import (
+    can_view_officer,
+    restrict_to_ids,
+    visible_officer_ids,
+)
+from app.presentation.api.v1.dependencies import CurrentUser, TeamAccess, require_role
 from app.presentation.middleware.rate_limiter import enforce_location_ping_rate_limit
 from app.presentation.schemas.location_schemas import (
     LocationActiveResponse,
@@ -531,7 +536,7 @@ async def ping_location(
 
 @router.get("/active", response_model=list[LocationActiveResponse])
 async def get_active_locations(
-    _current_user: Annotated[CurrentUserOutput, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: TeamAccess,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> list[LocationActiveResponse]:
     
@@ -539,19 +544,26 @@ async def get_active_locations(
     day_start = datetime.combine(company_today(), time.min, tzinfo=tz)
     day_end = day_start + timedelta(days=1)
 
-    # 1. Fetch user & attendance data from Postgres
-    res = await session.execute(
-        text("""
-            SELECT u.id AS officer_id, u.full_name AS officer_name, u.role AS officer_role,
-                   att.check_in_time AS login_time,
-                   att.check_out_time AS logout_time,
-                   ST_Y(att.check_in_location::geometry) AS login_latitude,
-                   ST_X(att.check_in_location::geometry) AS login_longitude
-            FROM users u
-            LEFT JOIN attendance att ON att.user_id = u.id AND att.check_in_time >= :day_start AND att.check_in_time < :day_end
-            WHERE u.role IN ('field_officer') AND u.is_active = true AND u.is_deleted = false
-        """).bindparams(day_start=day_start, day_end=day_end)
-    )
+    # 1. Fetch user & attendance data from Postgres, scoped to the caller's
+    #    team. Scoping HERE rather than after the Redis lookup matters: the
+    #    officer id list built below is what gets asked of the live cache,
+    #    so an unscoped query would pull other teams' current coordinates
+    #    out of Redis before anything had a chance to filter them.
+    allowed = await visible_officer_ids(session, current_user)
+    query = """
+        SELECT u.id AS officer_id, u.full_name AS officer_name, u.role AS officer_role,
+               att.check_in_time AS login_time,
+               att.check_out_time AS logout_time,
+               ST_Y(att.check_in_location::geometry) AS login_latitude,
+               ST_X(att.check_in_location::geometry) AS login_longitude
+        FROM users u
+        LEFT JOIN attendance att ON att.user_id = u.id AND att.check_in_time >= :day_start AND att.check_in_time < :day_end
+        WHERE u.role IN ('field_officer') AND u.is_active = true AND u.is_deleted = false
+    """
+    params: dict = {"day_start": day_start, "day_end": day_end}
+    query, params = restrict_to_ids(query, params, "u.id", allowed)
+
+    res = await session.execute(text(query), params)
     rows = res.all()
 
     officer_ids = [str(r.officer_id) for r in rows]
@@ -634,9 +646,20 @@ async def get_active_locations(
 async def get_location_history(
     officer_id: uuid.UUID,
     date: str,
-    _current_user: Annotated[CurrentUserOutput, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: CurrentUser,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> list[dict]:
+    # One officer's GPS track for one day. Authority comes from the
+    # reporting line: a supervisor may replay the day of an officer
+    # assigned to them, and an officer may replay their own. The gate was
+    # `require_role(ADMIN, MANAGER)`, which refused a supervising officer
+    # their own team.
+    if not await can_view_officer(session, current_user, officer_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This officer is not assigned to you, so you cannot view their location history.",
+        )
+
     # Same fix as get_location_diagnostics below, same root cause: asyncpg's
     # strict prepared-statement typing binds a plain Python str as VARCHAR,
     # and Postgres has no implicit VARCHAR->date cast in this comparison.
@@ -728,7 +751,7 @@ class PlaceNamesRequest(BaseModel):
 @router.post("/place-names")
 async def get_place_names(
     payload: PlaceNamesRequest,
-    _current_user: Annotated[CurrentUserOutput, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: TeamAccess,
 ) -> dict:
     """Readable place names for GPS positions, for the route timeline.
 
@@ -832,7 +855,7 @@ def _haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> flo
 async def get_location_diagnostics(
     officer_id: uuid.UUID,
     date: str,
-    _current_user: Annotated[CurrentUserOutput, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: CurrentUser,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
     """
@@ -853,6 +876,14 @@ async def get_location_diagnostics(
     not auto-corrected or excluded from the stats above - a bad point
     should be visible, not silently smoothed away.
     """
+    # Same reporting-line check as get_location_history: a diagnostic over
+    # somebody's GPS track is still their GPS track.
+    if not await can_view_officer(session, current_user, officer_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This officer is not assigned to you, so you cannot view their GPS diagnostics.",
+        )
+
     settings = get_settings()
 
     # Parsed once, up front, into a real date object rather than passed
@@ -1002,7 +1033,7 @@ class GeofenceBody(BaseModel):
 
 @router.get("/territories")
 async def list_territories(
-    _current_user: Annotated[CurrentUserOutput, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: TeamAccess,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> list[dict]:
     """Every territory with its geofence (null when none is set) and how
@@ -1074,7 +1105,7 @@ async def clear_territory_geofence(
 
 @router.get("/alerts")
 async def list_location_alerts(
-    _current_user: Annotated[CurrentUserOutput, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: TeamAccess,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     date: Optional[str] = None,
 ) -> list[dict]:

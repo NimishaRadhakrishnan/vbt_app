@@ -1,0 +1,44 @@
+# Vishakan Accounts dashboard — served by VBT Connect's nginx container.
+# Copy into /opt/vbt_app/infra/nginx/templates/ only AFTER the certificate exists.
+# Upstreams are looked up per request, so nginx (and VBT Connect) still start if the accounts containers are stopped.
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name accounts-dashboard.vishakanbiotech.com;
+
+    ssl_certificate     /etc/letsencrypt/live/accounts-dashboard.vishakanbiotech.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/accounts-dashboard.vishakanbiotech.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    resolver 127.0.0.11 valid=30s ipv6=off;
+    set $accounts_api http://vbt-accounts-api:8100;
+    set $accounts_web http://vbt-accounts-web:3100;
+
+    # The Tally connector's daily full copy is one upload; nginx's default limit is only 1 MB.
+    client_max_body_size 50m;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    location /api/ {
+        proxy_pass $accounts_api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header CF-Connecting-IP $http_cf_connecting_ip;
+        proxy_set_header Connection "";
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    location / {
+        proxy_pass $accounts_web;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Connection "";
+    }
+}

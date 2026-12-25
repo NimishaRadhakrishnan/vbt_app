@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
+from typing import Optional
 from datetime import timezone, datetime, timedelta
 
 import jwt
@@ -118,6 +119,26 @@ class JWTTokenService(TokenService):
         await self._redis.expire(key, max(1, self._settings.refresh_token_grace_seconds))
 
         return await self.issue_token_pair(uuid.UUID(user_id_str), role)
+
+    async def identify_refresh_token(self, refresh_token: str) -> Optional[uuid.UUID]:
+        """Read the owner out of Redis without touching the token.
+
+        No `expire`, no `delete`, no rotation - sign-out calls this before
+        revoking, and a read that quietly shortened the token's life would
+        make a failed sign-out destructive.
+        """
+        hashed = self._hash_refresh_token(refresh_token)
+        stored = await self._redis.get(f"{_REFRESH_KEY_PREFIX}{hashed}")
+        if stored is None:
+            return None
+        user_id_str = stored.split(":", 1)[0]
+        try:
+            return uuid.UUID(user_id_str)
+        except ValueError:
+            # A malformed value means someone wrote to this key by hand or
+            # the format changed. Treat it as unknown rather than crashing
+            # the sign-out it was supposed to help.
+            return None
 
     async def revoke_refresh_token(self, refresh_token: str) -> None:
         hashed = self._hash_refresh_token(refresh_token)

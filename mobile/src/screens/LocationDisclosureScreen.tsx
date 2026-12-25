@@ -36,6 +36,7 @@ import {
   View,
 } from 'react-native';
 
+import { SafeAreaView } from 'react-native-safe-area-context';
 import { ConsentService } from '../services/consent';
 import { DisclosureContent } from '../constants/disclosure';
 import { color, font, fontWeight, radius, spacing } from '../theme';
@@ -125,7 +126,17 @@ export default function LocationDisclosureScreen({ navigation, route }: Props) {
   }
 
   return (
-    <View style={styles.screen}>
+    // SafeAreaView, not View. Expo SDK 54 enforces edge-to-edge on Android
+    // and it cannot be turned off, so the system status and navigation
+    // bars now draw over the app rather than beside it.
+    //
+    // The bottom inset is the one that matters here: `styles.actions` is
+    // pinned to the bottom of the screen, so without it the navigation bar
+    // sits on top of "I understand, continue". A consent button that is
+    // half-covered by system UI is precisely the tap-without-reading
+    // failure the comment on those actions exists to prevent, and this is
+    // the screen Google requires before the location permission prompt.
+    <SafeAreaView style={styles.screen} edges={['top', 'bottom']}>
       <ScrollView contentContainerStyle={styles.content}>
         <Text style={styles.title}>{disclosure.title}</Text>
 
@@ -172,7 +183,7 @@ export default function LocationDisclosureScreen({ navigation, route }: Props) {
           <Text style={styles.secondaryButtonText}>Not now</Text>
         </TouchableOpacity>
       </View>
-    </View>
+    </SafeAreaView>
   );
 }
 

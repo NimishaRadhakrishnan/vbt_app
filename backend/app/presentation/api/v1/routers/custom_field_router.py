@@ -26,6 +26,11 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.application.services.officer_scope import (
+    can_view_officer,
+    is_admin,
+    sees_all_officers,
+)
 from app.infrastructure.audit.audit_log import write_audit_log
 from app.infrastructure.database.session import get_db_session
 from app.presentation.api.v1.dependencies import CurrentUser, require_role
@@ -109,6 +114,66 @@ async def get_my_custom_fields(
     )
 
 
+
+# Which table owns a record, per form. record_id is polymorphic - it is
+# the real submission's own id, so the owner lives in a different table
+# for each form_key.
+#
+# A form_key not listed here cannot be resolved to an owner, and an
+# unresolvable owner fails closed (admins only). Deliberate: when the
+# other forms are wired up, whoever does it has to add a line here and
+# will notice. Silently accepting an unknown form is how this endpoint
+# came to take any record_id from anyone.
+_RECORD_OWNER_SQL = {
+    "day_closure": "SELECT user_id AS owner_id FROM visits WHERE id = :record_id",
+    "weekly_plan": "SELECT user_id AS owner_id FROM weekly_plans WHERE id = :record_id",
+    "leave_request": "SELECT officer_id AS owner_id FROM leave_requests WHERE id = :record_id",
+    "farmer_registration": "SELECT created_by AS owner_id FROM farmers WHERE id = :record_id",
+}
+
+
+async def _record_owner(session: AsyncSession, form_key: str, record_id: uuid.UUID):
+    """The officer whose record this is, or None if it cannot be resolved."""
+    sql = _RECORD_OWNER_SQL.get(form_key)
+    if sql is None:
+        return None
+    row = (await session.execute(text(sql), {"record_id": record_id})).first()
+    return row.owner_id if row else None
+
+
+async def _assert_may_read_answers(session, current_user, form_key, record_id) -> None:
+    """Owner, their supervisor, or an admin.
+
+    Any signed-in user could read any record's answers by id. Custom
+    answers are free text attached to day closures, so they hold
+    whatever an officer typed.
+    """
+    owner = await _record_owner(session, form_key, record_id)
+    if owner is None:
+        if not sees_all_officers(current_user):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail="You cannot view answers for this record.")
+        return
+    if not await can_view_officer(session, current_user, owner):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="You cannot view answers for this record.")
+
+
+async def _assert_may_write_answers(session, current_user, form_key, record_id) -> None:
+    """The owner, or an admin. A supervisor may READ but not overwrite.
+
+    The INSERT is `ON CONFLICT ... DO UPDATE SET value`, so without this
+    any signed-in user could silently rewrite another officer's answers
+    on a submitted day closure.
+    """
+    owner = await _record_owner(session, form_key, record_id)
+    if is_admin(current_user):
+        return
+    if owner is None or owner != current_user.user_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="You can only save answers on your own submission.")
+
+
 @router.post("/custom-fields/{form_key}/{record_id}/answers", status_code=status.HTTP_201_CREATED)
 async def submit_custom_field_answers(
     form_key: str,
@@ -121,6 +186,7 @@ async def submit_custom_field_answers(
     (record_id is that submission's own id - a visit_id for
     day_closure, etc.). Called alongside the real submit endpoint, not
     instead of it - this never blocks or replaces the actual save."""
+    await _assert_may_write_answers(session, current_user, form_key, record_id)
     for field_key, value in payload.answers.items():
         await session.execute(
             text("""
@@ -137,9 +203,12 @@ async def submit_custom_field_answers(
 async def get_custom_field_answers(
     form_key: str,
     record_id: uuid.UUID,
-    _current_user: CurrentUser,
+    current_user: CurrentUser,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> list[CustomFieldAnswerResponse]:
+    # Was `_current_user` - the underscore said out loud that the signed-in
+    # user was accepted and then ignored.
+    await _assert_may_read_answers(session, current_user, form_key, record_id)
     result = await session.execute(
         text("SELECT field_key, value FROM custom_field_answers WHERE form_key = :form_key AND record_id = :record_id")
         .bindparams(form_key=form_key, record_id=record_id)

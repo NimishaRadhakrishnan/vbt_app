@@ -12,11 +12,18 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.infrastructure.config.company_time import company_today
 from app.application.services.activity_aggregation_service import ActivityAggregationService
 from app.core.container import get_activity_aggregation_service
 from app.domain.value_objects.role import Role
 from app.infrastructure.database.session import get_db_session
-from app.presentation.api.v1.dependencies import CurrentUser, require_role
+from app.application.services.officer_scope import (
+    can_supervise_officer,
+    can_view_officer,
+    restrict_to_ids,
+    visible_officer_ids,
+)
+from app.presentation.api.v1.dependencies import CurrentUser, TeamAccess, require_role
 from app.presentation.schemas.momentum_schemas import (
     BadgeResponse,
     KudosCreateRequest,
@@ -72,7 +79,7 @@ async def get_my_momentum(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     service: Annotated[ActivityAggregationService, Depends(get_activity_aggregation_service)],
 ) -> MomentumMeResponse:
-    today = dt.date.today()
+    today = company_today()
     start_of_month = _get_start_of_month(today)
     start_of_last_month, last_month_cutoff = _get_previous_period_window(today, start_of_month)
 
@@ -149,30 +156,50 @@ async def get_my_momentum(
 
 @router.get("/team", response_model=MomentumTeamResponse)
 async def get_team_momentum(
-    current_user: Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: TeamAccess,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     service: Annotated[ActivityAggregationService, Depends(get_activity_aggregation_service)],
 ) -> MomentumTeamResponse:
-    today = dt.date.today()
+    """Target hit rate, badges and personal bests for the caller's own team.
+
+    All three figures used to be company-wide for every caller, so a
+    supervisor's "team momentum" card was really a company card - the
+    percentage moved when officers they have never met missed their
+    targets. Each is now scoped to the officers the caller supervises; an
+    admin still gets the company, which is what the admin card is for.
+    """
+    today = company_today()
     start_of_month = _get_start_of_month(today)
     start_of_week = _get_start_of_week(today)
 
+    allowed = await visible_officer_ids(session, current_user)
+    scoped_ids = None if allowed is None else sorted(allowed)
+
     # 1. Percent of officers who hit their monthly target so far
-    hit_count, total_count = await service.get_monthly_target_hit_rate(start_of_month)
+    hit_count, total_count = await service.get_monthly_target_hit_rate(
+        start_of_month, officer_ids=scoped_ids
+    )
     percent_hit = 0.0
     if total_count > 0:
         percent_hit = (hit_count / total_count) * 100.0
 
-    # 2. Total badges earned team-wide this month
-    badges_res = await session.execute(
-        text("SELECT COUNT(*) FROM user_badges WHERE earned_at >= :som").bindparams(som=start_of_month)
+    # 2. Badges earned this month, by the caller's team
+    badges_query = "SELECT COUNT(*) FROM user_badges WHERE earned_at >= :som"
+    badges_params: dict = {"som": start_of_month}
+    badges_query, badges_params = restrict_to_ids(
+        badges_query, badges_params, "user_id", allowed
     )
+    badges_res = await session.execute(text(badges_query), badges_params)
     badges_earned = badges_res.scalar() or 0
 
-    # 3. Personal bests beaten this week
-    pb_res = await session.execute(
-        text("SELECT COUNT(DISTINCT user_id) FROM personal_bests WHERE achieved_period_start = :sow").bindparams(sow=start_of_week)
+    # 3. Personal bests beaten this week, by the caller's team
+    pb_query = (
+        "SELECT COUNT(DISTINCT user_id) FROM personal_bests "
+        "WHERE achieved_period_start = :sow"
     )
+    pb_params: dict = {"sow": start_of_week}
+    pb_query, pb_params = restrict_to_ids(pb_query, pb_params, "user_id", allowed)
+    pb_res = await session.execute(text(pb_query), pb_params)
     pbs_this_week = pb_res.scalar() or 0
 
     return MomentumTeamResponse(
@@ -185,11 +212,20 @@ async def get_team_momentum(
 @router.get("/officers/{user_id}", response_model=MomentumMeResponse)
 async def get_officer_momentum(
     user_id: uuid.UUID,
-    current_user: Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: CurrentUser,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     service: Annotated[ActivityAggregationService, Depends(get_activity_aggregation_service)],
 ) -> MomentumMeResponse:
-    today = dt.date.today()
+    # One officer's momentum, targets and achievements. Authority from the
+    # reporting line, so a supervising officer can see the officers
+    # assigned to them.
+    if not await can_view_officer(session, current_user, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This officer is not assigned to you, so you cannot view their momentum.",
+        )
+
+    today = company_today()
     start_of_month = _get_start_of_month(today)
     start_of_last_month, last_month_cutoff = _get_previous_period_window(today, start_of_month)
 
@@ -313,9 +349,30 @@ async def update_target(
 @router.post("/kudos", response_model=KudosResponse, status_code=status.HTTP_201_CREATED)
 async def give_kudos(
     payload: KudosCreateRequest,
-    current_user: Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: TeamAccess,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> KudosResponse:
+    # A supervisor may recognise their own officers; previously only
+    # admin/manager could, so a supervising officer could not give kudos to
+    # the team they are responsible for.
+    #
+    # Scoped rather than open: kudos add to an officer's momentum score, so
+    # letting anybody award them to anybody makes the score unreliable.
+    # Giving kudos to yourself is refused for the same reason.
+    if payload.to_user_id == current_user.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You cannot give kudos to yourself.",
+        )
+    # Supervisory authority, not read access: kudos add to an officer's
+    # momentum score, so HR - which can see every officer - must not be
+    # able to award them.
+    if not await can_supervise_officer(session, current_user, payload.to_user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This officer is not assigned to you, so you cannot give them kudos.",
+        )
+
     res = await session.execute(
         text("""
             INSERT INTO kudos (from_user_id, to_user_id, task_id, message)
@@ -389,7 +446,7 @@ async def get_quarterly_momentum(
     to an even 12-way split and a 0 target if admin hasn't configured
     annual_targets yet, so the widget always has something to render
     instead of erroring."""
-    today = dt.date.today()
+    today = company_today()
     months: list[dict] = []
     total_actual = 0
     total_target = 0.0

@@ -235,3 +235,194 @@ def test_block_message_points_to_the_no_activity_option():
         pytest.skip("only meaningful after working hours on a working day")
     r = _logout(FO, "field_officer")
     assert "No activity today" in r.json()["detail"]
+
+
+# --- sign-out releases the device's push registration ---
+#
+# Nothing deleted from push_token before this. The app has no push support
+# yet, so no row has ever existed in production - which is the only reason
+# it has not shown up as "I signed out and still got reminders". These
+# tests fix the lifecycle now, while it is three lines, rather than during
+# the reminder release.
+
+def _push_rows(engine, user_id):
+    with engine.begin() as c:
+        return [
+            r.token for r in c.execute(
+                text("SELECT token FROM push_token WHERE user_id = :u ORDER BY token").bindparams(u=user_id)
+            ).all()
+        ]
+
+
+def _give_push_token(engine, user_id, token):
+    with engine.begin() as c:
+        c.execute(
+            text("DELETE FROM push_token WHERE token = :t").bindparams(t=token)
+        )
+        c.execute(
+            text(
+                "INSERT INTO push_token (user_id, token, platform) VALUES (:u, :t, 'android')"
+            ).bindparams(u=user_id, t=token)
+        )
+
+
+def test_logout_releases_the_signing_out_officers_push_token(engine):
+    _give_push_token(engine, ADMIN, "ExponentPushToken[logout-test-admin]")
+    assert _push_rows(engine, ADMIN) == ["ExponentPushToken[logout-test-admin]"]
+
+    r = _logout(ADMIN, "admin")
+
+    assert r.status_code == 204
+    assert _push_rows(engine, ADMIN) == [], (
+        "a signed-out device must stop receiving this officer's reminders"
+    )
+
+
+def test_logout_leaves_other_officers_push_tokens_alone(engine):
+    """The DELETE is scoped by user_id. If that scope is ever lost, this
+    fails loudly instead of silently unsubscribing the whole company."""
+    _give_push_token(engine, ADMIN, "ExponentPushToken[logout-test-admin]")
+    _give_push_token(engine, FO, "ExponentPushToken[logout-test-other]")
+
+    r = _logout(ADMIN, "admin")
+
+    assert r.status_code == 204
+    assert _push_rows(engine, ADMIN) == []
+    assert _push_rows(engine, FO) == ["ExponentPushToken[logout-test-other]"], (
+        "signing one officer out must not unsubscribe anybody else"
+    )
+    with engine.begin() as c:
+        c.execute(text("DELETE FROM push_token WHERE user_id = :u").bindparams(u=FO))
+
+
+# --- sign-out with an expired access token ---
+#
+# The 15-minute access token is the normal thing to arrive with: a phone
+# that has been in a pocket since the morning signs out with a stale one,
+# so `current_user` is None by the time logout runs. Keying push-token
+# cleanup off current_user meant it only ever fired for sessions fresh
+# enough not to need it. The owner now comes from the refresh token in
+# Redis, read before the token is revoked.
+
+def _dispose_redis():
+    """Drop the shared Redis pool's connections between event loops.
+
+    redis_client.py builds one module-level ConnectionPool, and each
+    asyncio.run() in this file creates a fresh loop. A connection opened
+    under a previous loop raises "Event loop is closed" when reused. Same
+    harness concern as the engine dispose above, same remedy - it says
+    nothing about the product.
+    """
+    import asyncio as _asyncio
+
+    from app.infrastructure.cache.redis_client import _pool
+
+    try:
+        _asyncio.run(_pool.disconnect())
+    except Exception:
+        pass
+
+
+def _logout_without_access_token(refresh_token: str):
+    """POST /auth/logout with no Authorization header at all.
+
+    Deliberately does NOT override get_current_user_optional: an expired
+    access token and no access token reach this endpoint identically, as
+    current_user=None, and overriding would test the wrong thing.
+    """
+    import asyncio as _asyncio
+
+    from app.infrastructure.database.session import engine as app_engine
+    from app.main import app
+
+    try:
+        _asyncio.run(app_engine.dispose())
+    except Exception:
+        pass
+    _dispose_redis()
+
+    async def go():
+        try:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+                return await c.post(
+                    "/api/v1/auth/logout", json={"refresh_token": refresh_token}
+                )
+        finally:
+            await app_engine.dispose()
+
+    return _asyncio.run(go())
+
+
+def _issue_real_refresh_token(user_id, role: str) -> str:
+    """A refresh token minted by the real service, not a hand-built key.
+
+    Writing the Redis key by hand would pass even if the router read it in
+    a format the service never writes.
+    """
+    import asyncio as _asyncio
+
+    from app.infrastructure.cache.redis_client import get_redis_client
+    from app.infrastructure.config.settings import get_settings
+    from app.infrastructure.security.jwt_token_service import JWTTokenService
+
+    _dispose_redis()
+
+    async def go():
+        redis = get_redis_client()
+        service = JWTTokenService(settings=get_settings(), redis=redis)
+        pair = await service.issue_token_pair(user_id, role)
+        return pair.refresh_token
+
+    return _asyncio.run(go())
+
+
+def test_expired_access_token_still_releases_the_push_token(engine):
+    """The case the first implementation missed entirely."""
+    _give_push_token(engine, ADMIN, "ExponentPushToken[logout-test-expired]")
+    assert _push_rows(engine, ADMIN) == ["ExponentPushToken[logout-test-expired]"]
+
+    refresh = _issue_real_refresh_token(ADMIN, "admin")
+    r = _logout_without_access_token(refresh)
+
+    assert r.status_code == 204, r.text
+    assert _push_rows(engine, ADMIN) == [], (
+        "an officer signing out after their access token expired - the normal "
+        "case - must still have their device released"
+    )
+
+
+def test_unknown_refresh_token_is_accepted_and_releases_nothing(engine):
+    """A replayed or already-revoked sign-out must not 500, and must not
+    guess at a user to unsubscribe."""
+    _give_push_token(engine, ADMIN, "ExponentPushToken[logout-test-untouched]")
+
+    r = _logout_without_access_token("not-a-real-refresh-token")
+
+    assert r.status_code == 204
+    assert _push_rows(engine, ADMIN) == ["ExponentPushToken[logout-test-untouched]"]
+    with engine.begin() as c:
+        c.execute(text("DELETE FROM push_token WHERE user_id = :u").bindparams(u=ADMIN))
+
+
+def test_the_refresh_token_is_actually_revoked_not_just_read(engine):
+    """identify_refresh_token must not replace the revocation it informs."""
+    import asyncio as _asyncio
+
+    from app.infrastructure.cache.redis_client import get_redis_client
+    from app.infrastructure.config.settings import get_settings
+    from app.infrastructure.security.jwt_token_service import JWTTokenService
+
+    refresh = _issue_real_refresh_token(ADMIN, "admin")
+
+    def owner_of_sync(tok):
+        _dispose_redis()
+        return _asyncio.run(owner_of(tok))
+
+    async def owner_of(tok):
+        return await JWTTokenService(
+            settings=get_settings(), redis=get_redis_client()
+        ).identify_refresh_token(tok)
+
+    assert owner_of_sync(refresh) == ADMIN, "token should be live before logout"
+    assert _logout_without_access_token(refresh).status_code == 204
+    assert owner_of_sync(refresh) is None, "token should be gone after logout"

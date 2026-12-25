@@ -21,13 +21,21 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.infrastructure.config.company_time import company_today
 from app.infrastructure.momentum.detection import check_momentum_milestones
 from app.domain.repositories.notification_repository import NotificationRepository
 from app.domain.entities.notification import Notification
 from app.core.container import get_notification_repository
 from app.domain.value_objects.role import Role
 from app.infrastructure.database.session import get_db_session
-from app.presentation.api.v1.dependencies import CurrentUser, require_role
+from app.application.services.officer_scope import (
+    can_supervise_officer,
+    is_admin,
+    can_view_officer,
+    restrict_to_ids,
+    visible_officer_ids,
+)
+from app.presentation.api.v1.dependencies import CurrentUser, TeamAccess, require_role
 from app.presentation.schemas.task_schemas import (
     TaskCreateRequest,
     TaskResponse,
@@ -43,7 +51,14 @@ _ALLOWED_STATUSES = {"assigned", "in_progress", "pending_review", "done", "cance
 # "done" is deliberately excluded - it's only ever reachable via
 # PATCH /tasks/{id}/review (admin/manager approval), so there's exactly
 # one code path that sets status='done', not two with different rules.
-_OFFICER_SETTABLE_STATUSES = {"assigned", "in_progress", "pending_review", "cancelled"}
+# Rule (b): "cancelled" is NOT here. An officer closing their own task
+# with no reason and no second pair of eyes is how work disappears
+# quietly. Their manager or an admin cancels, and must say why.
+_OFFICER_SETTABLE_STATUSES = {"assigned", "in_progress", "pending_review"}
+
+#: Terminal. Reaching one of these closes the task; leaving one is a
+#: supervisory act, never something the assignee does alone.
+_TERMINAL_STATUSES = {"cancelled", "done"}
 # related_type values that require photo proof before a task can move to
 # pending_review - a farmer/dealer visit needs evidence; a general task
 # doesn't have anywhere to point a camera.
@@ -73,7 +88,7 @@ def _row_to_response(row) -> TaskResponse:
     # the task is out of the officer's hands once submitted, so it
     # shouldn't be flagged overdue even if due_date has passed while it
     # sits waiting for a manager to review it.
-    is_overdue = row.status not in ("done", "cancelled", "pending_review") and row.due_date < date.today()
+    is_overdue = row.status not in ("done", "cancelled", "pending_review") and row.due_date < company_today()
     return TaskResponse(
         id=row.id,
         title=row.title,
@@ -113,6 +128,18 @@ async def create_task(
     assignee_row = assignee_check.first()
     if not assignee_row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assigned officer not found.")
+
+    # Rule (a): a manager acts only within their own reporting line.
+    # require_role(ADMIN, MANAGER) on the decorator checks the role string
+    # and nothing else, so any manager could act on any officer's task in
+    # the company.
+    if not is_admin(current_user) and not await can_supervise_officer(
+        session, current_user, payload.assigned_to
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only assign tasks to officers in your own team.",
+        )
 
     task_id = uuid.uuid4()
     now = datetime.now(timezone.utc)
@@ -154,17 +181,38 @@ async def list_tasks(
     assigned_to: Optional[uuid.UUID] = None,
     status_filter: Optional[str] = None,
 ) -> list[TaskResponse]:
-    # RBAC: non-admins/managers can only ever see their own tasks, enforced
-    # server-side — the query parameter can't be used to look at someone
-    # else's tasks regardless of what the frontend sends.
-    is_privileged = current_user.role in (Role.ADMIN.value, Role.MANAGER.value)
-    effective_assigned_to = assigned_to if is_privileged else current_user.user_id
+    # RBAC, enforced server-side: `assigned_to` cannot be used to look at
+    # somebody outside the caller's reporting line, whatever the frontend
+    # sends - and omitting it must not mean "everybody".
+    #
+    # Applied as a filter rather than by overwriting the parameter. An
+    # older version silently replaced `assigned_to` with the caller's own
+    # id, so an officer asking for a colleague's tasks got their OWN tasks
+    # back in a 200 - a wrong answer that looks like a right one.
+    #
+    # BOTH BRANCHES ARE LOAD-BEARING. Between 4 and 23 December the `else`
+    # was lost in a merge, leaving the 403 below as the only guard. That
+    # guard fires only when the caller NAMES someone outside their line;
+    # with no parameter at all the query was unscoped and returned every
+    # task in the company to anyone signed in. `restrict_to_ids` sat
+    # imported and uncalled the whole time. tests/integration/
+    # test_task_list_scope.py exists to make that impossible to repeat.
+    allowed = await visible_officer_ids(session, current_user)
+    if assigned_to is not None and allowed is not None and assigned_to not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This officer is not assigned to you, so you cannot view their tasks.",
+        )
 
     query = _SELECT_TASK_SQL + " WHERE t.is_deleted = false"
     params: dict = {}
-    if effective_assigned_to is not None:
+    if assigned_to is not None:
         query += " AND t.assigned_to = :assigned_to"
-        params["assigned_to"] = effective_assigned_to
+        params["assigned_to"] = assigned_to
+    else:
+        # `allowed` is None for admins and HR, and restrict_to_ids treats
+        # that as unrestricted - so this does not scope them to nothing.
+        query, params = restrict_to_ids(query, params, "t.assigned_to", allowed)
     if status_filter is not None:
         if status_filter not in _ALLOWED_STATUSES:
             raise HTTPException(status_code=400, detail=f"Invalid status filter. Must be one of {_ALLOWED_STATUSES}.")
@@ -172,7 +220,10 @@ async def list_tasks(
         params["status_filter"] = status_filter
     query += " ORDER BY t.due_date ASC, t.created_at DESC"
 
-    result = await session.execute(text(query).bindparams(**params))
+    # execute(text, params), NOT text(query).bindparams(**params): the
+    # officer id list has to reach asyncpg as an array for `= ANY(...)`.
+    # bindparams would send it as a scalar and the query would fail.
+    result = await session.execute(text(query), params)
     return [_row_to_response(row) for row in result.all()]
 
 
@@ -187,8 +238,9 @@ async def get_task(
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
 
-    is_privileged = current_user.role in (Role.ADMIN.value, Role.MANAGER.value)
-    if not is_privileged and row.assigned_to != current_user.user_id:
+    if row.assigned_to is not None and not await can_view_officer(
+        session, current_user, row.assigned_to
+    ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only view your own tasks.")
 
     return _row_to_response(row)
@@ -198,7 +250,7 @@ async def get_task(
 async def update_task(
     task_id: uuid.UUID,
     payload: TaskUpdateRequest,
-    _current_user: Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER))],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     notification_repo: Annotated[NotificationRepository, Depends(get_notification_repository)],
 ) -> TaskResponse:
@@ -207,11 +259,34 @@ async def update_task(
     if not existing_row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
 
+    # Rule (a): a manager acts only within their own reporting line.
+    # require_role(ADMIN, MANAGER) on the decorator checks the role string
+    # and nothing else, so any manager could act on any officer's task in
+    # the company.
+    # The parameter was `_current_user`: the underscore said plainly that
+    # the signed-in user was accepted and then ignored.
+    if not is_admin(current_user) and not await can_supervise_officer(
+        session, current_user, existing_row.assigned_to
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This task belongs to an officer outside your team.",
+        )
+
     fields_to_update = payload.model_dump(exclude_unset=True)
     if not fields_to_update:
         return _row_to_response(existing_row)
 
     if "assigned_to" in fields_to_update:
+        # Reassignment has to stay inside the line too, or rule (a) is
+        # one PATCH away from being bypassed.
+        if not is_admin(current_user) and not await can_supervise_officer(
+            session, current_user, fields_to_update["assigned_to"]
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only reassign tasks to officers in your own team.",
+            )
         assignee_check = await session.execute(
             text("SELECT id FROM users WHERE id = :id").bindparams(id=fields_to_update["assigned_to"])
         )
@@ -270,9 +345,69 @@ async def update_task_status(
     if not existing_row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
 
-    is_privileged = current_user.role in (Role.ADMIN.value, Role.MANAGER.value)
-    if not is_privileged and existing_row.assigned_to != current_user.user_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only update your own tasks.")
+    owns_it = existing_row.assigned_to == current_user.user_id
+    # Rule (a): a ROLE is not a scope. `role in (admin, manager)` let any
+    # manager move any task in the company, including other teams'.
+    # can_supervise_officer's contract: "never on themselves - the
+    # self-check lives at the call sites". Without the self-exclusion an
+    # officer counted as their own supervisor, walked past the rule (b)
+    # refusal, and was told a reason was required - which implies they
+    # could cancel if they supplied one. They cannot.
+    may_supervise = is_admin(current_user) or (
+        existing_row.assigned_to != current_user.user_id
+        and await can_supervise_officer(session, current_user, existing_row.assigned_to)
+    )
+    if not owns_it and not may_supervise:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This task belongs to an officer outside your team.",
+        )
+
+    if payload.status not in _OFFICER_SETTABLE_STATUSES and not may_supervise:
+        # Rule (b): the officer owns the task but may not cancel it.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only your manager or an admin can cancel a task.",
+        )
+
+    # --- A closed task is closed (v4 item 3) ---
+    #
+    # 'cancelled' and 'done' are terminal. An officer must not be able to
+    # quietly drag either back into play - a cancelled task reappearing as
+    # 'in_progress', or an approved one being reopened and resubmitted,
+    # changes what the record says happened. Reopening is a supervisory
+    # act, and it leaves the cancellation fields cleared so a task is
+    # never both open and carrying "cancelled because...".
+    if existing_row.status in _TERMINAL_STATUSES:
+        if not may_supervise:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"This task is {existing_row.status}. Only your manager or an "
+                    "admin can reopen it."
+                ),
+            )
+        if payload.status in _TERMINAL_STATUSES:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"This task is already {existing_row.status}. Reopen it first "
+                    "if the work needs to restart."
+                ),
+            )
+
+    reopening = (
+        existing_row.status in _TERMINAL_STATUSES
+        and payload.status not in _TERMINAL_STATUSES
+    )
+
+    if payload.status == "cancelled":
+        reason = (payload.cancellation_reason or "").strip()
+        if not reason:
+            raise HTTPException(
+                status_code=400,
+                detail="A cancellation reason is required so the record says why the work stopped.",
+            )
 
     # Photo proof required to submit a farmer/dealer task for review - a
     # general task has nothing to photograph, so it's not required there.
@@ -292,7 +427,13 @@ async def update_task_status(
             SET status = :status, updated_at = :updated_at,
                 proof_photo_url = COALESCE(:photo, proof_photo_url),
                 proof_gps_lat = COALESCE(:lat, proof_gps_lat),
-                proof_gps_lng = COALESCE(:lng, proof_gps_lng)
+                proof_gps_lng = COALESCE(:lng, proof_gps_lng),
+                cancelled_by = CASE WHEN :status = 'cancelled' THEN CAST(:actor AS uuid)
+                                    WHEN :reopening THEN NULL
+                                    ELSE cancelled_by END,
+                cancellation_reason = CASE WHEN :status = 'cancelled' THEN :cancel_reason
+                                           WHEN :reopening THEN NULL
+                                           ELSE cancellation_reason END
             WHERE id = :id
         """).bindparams(
             status=payload.status,
@@ -300,6 +441,9 @@ async def update_task_status(
             photo=payload.proof_photo_url,
             lat=payload.proof_gps_lat,
             lng=payload.proof_gps_lng,
+            actor=current_user.user_id,
+            reopening=reopening,
+            cancel_reason=(payload.cancellation_reason or "").strip() or None,
             id=task_id,
         )
     )
@@ -331,6 +475,25 @@ async def review_task(
     existing_row = existing.first()
     if not existing_row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+
+    # Rule (a): approving another team's work is still acting on it.
+    #
+    # And nobody signs off their own work (v4 item 3). A manager with a
+    # task assigned to themselves would otherwise submit it for review
+    # and approve it in the next request - can_supervise_officer returns
+    # True for self, so the self-check has to be here, as its docstring
+    # says. An admin is the stated exception.
+    if not is_admin(current_user):
+        if existing_row.assigned_to == current_user.user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You cannot approve your own task. An admin must review it.",
+            )
+        if not await can_supervise_officer(session, current_user, existing_row.assigned_to):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This task belongs to an officer outside your team.",
+            )
 
     if existing_row.status != "pending_review":
         raise HTTPException(

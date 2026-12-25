@@ -1,0 +1,19 @@
+node_modules/
+.expo/
+dist/
+web-build/
+*.jks
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
+.env
+*.log
+.DS_Store
+# Anchored with a leading slash: these are the generated native
+# projects at the mobile/ root only. Unanchored, `android/` matches at
+# ANY depth and silently swallowed modules/wake-lock/android, which is
+# hand-written source and must be committed.
+/android/
+/ios/

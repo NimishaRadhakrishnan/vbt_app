@@ -79,6 +79,7 @@ const SECTION_ICONS: Record<string, React.ComponentType<{ className?: string }>>
 
 const ROLE_LABELS: Record<string, string> = {
   admin: "Administrator",
+  hr: "HR",
   field_officer: "Officer",
   manager: "Regional Manager",
 };
@@ -144,6 +145,20 @@ export default function Dashboard() {
     }
   }, [isLoading, user, router]);
 
+  // HR's home is the HR dashboard, not this page.
+  //
+  // Login sends everybody to /dashboard, and this page is built around
+  // admin, manager and officer tabs - every panel on it is gated to one of
+  // those three. An HR account landing here would get a shell with almost
+  // nothing in it and a handful of 403s, which looks like a broken app
+  // rather than a role that is working correctly. /dashboard/hr is the
+  // screen built for the monitoring HR actually does.
+  useEffect(() => {
+    if (!isLoading && user?.role === "hr") {
+      router.replace("/dashboard/hr");
+    }
+  }, [isLoading, user, router]);
+
   const [activeTab, setActiveTab] = useState("map");
   const [hasSetLandingTab, setHasSetLandingTab] = useState(false);
   const [navQuery, setNavQuery] = useState("");
@@ -160,6 +175,18 @@ export default function Dashboard() {
   const [hrPolicies, setHrPolicies] = useState<any[]>([]);
   const [enquiries, setEnquiries] = useState<any[]>([]);
   const [leaveForm, setLeaveForm] = useState({ leave_type: "planned", start_date: "", end_date: "", reason: "" });
+  // The officers who report to the signed-in user, from
+  // GET /users/me/assigned-officers. Empty for somebody with no team.
+  const [assignedOfficers, setAssignedOfficers] = useState<any[]>([]);
+  // Per-row remarks on a leave decision, keyed by leave id. The requirement
+  // is that a decision carries remarks, so the box sits in the row being
+  // decided rather than in a shared field that could be submitted against
+  // the wrong request.
+  const [leaveRemarks, setLeaveRemarks] = useState<Record<string, string>>({});
+  const [leaveHistoryFor, setLeaveHistoryFor] = useState<string | null>(null);
+  const [leaveHistory, setLeaveHistory] = useState<any[]>([]);
+  const [leaveHistoryLoading, setLeaveHistoryLoading] = useState(false);
+  const [decidingLeaveId, setDecidingLeaveId] = useState<string | null>(null);
   const [leaveSubmitting, setLeaveSubmitting] = useState(false);
   const [leaveMessage, setLeaveMessage] = useState({ type: "", text: "" });
   const [enquiryForm, setEnquiryForm] = useState({ district: "", description: "" });
@@ -435,7 +462,30 @@ export default function Dashboard() {
   const fetchUsers = async (archived = isArchivedTab) => {
     setLoadingUsers(true);
     try {
-      const res: any = await apiFetch(`/users?archived=${archived}`);
+      // Page through the whole list instead of taking the first response.
+      //
+      // GET /users defaults to limit=50 and this call sent no limit, while
+      // the screen has no pagination control - so with more than 50 staff
+      // the admin saw the first 50 and had no way to reach the rest.
+      // Nothing said so; the table simply ended.
+      //
+      // That silently broke the hierarchy work: a supervisor could not be
+      // assigned to an officer beyond the first page, and the Reports To
+      // column could not resolve a supervisor who was not on it.
+      //
+      // 200 is the server's maximum per request (le=200), so the loop asks
+      // for that and stops when a short page comes back.
+      const PAGE = 200;
+      const all: any[] = [];
+      for (let offset = 0; ; offset += PAGE) {
+        const page: any = await apiFetch(`/users?archived=${archived}&limit=${PAGE}&offset=${offset}`);
+        const batch = page.items || [];
+        all.push(...batch);
+        // Guard against a server that ignores the parameters: without it a
+        // repeating first page would loop forever and hang the tab.
+        if (batch.length < PAGE || all.length > 10000) break;
+      }
+      const res: any = { items: all };
       setUsersList(res.items || []);
     } catch (err) {
       console.error("Failed to fetch users:", err);
@@ -638,6 +688,22 @@ export default function Dashboard() {
         console.error("Failed to fetch officer momentum:", err);
       }
     }
+
+    try {
+      // Who reports to the signed-in user. This is what decides whether the
+      // Assigned Officers section and the approval controls appear - not the
+      // role string. An officer can be made a supervisor and their role stays
+      // "field_officer", so gating the UI on the role would hide the team
+      // from the person responsible for it.
+      //
+      // Open to any signed-in user and returns [] for somebody with no team,
+      // so one unconditional call answers it without guessing from the role.
+      const assigned: any = await apiFetch("/users/me/assigned-officers");
+      setAssignedOfficers(assigned || []);
+    } catch (err) {
+      console.error("Failed to fetch assigned officers:", err);
+      setAssignedOfficers([]);
+    }
   };
 
   const uploadFileGeneric = async (endpoint: string, file: File): Promise<string> => {
@@ -673,16 +739,69 @@ export default function Dashboard() {
   };
 
   const handleLeaveDecision = async (leaveId: string, approve: boolean) => {
+    // A rejection without a reason is not usable by the officer receiving
+    // it - "rejected" and nothing else leaves them with no idea whether to
+    // reapply for another week or stop asking. Approvals may be silent.
+    const remarks = (leaveRemarks[leaveId] || "").trim();
+    if (!approve && !remarks) {
+      setLeaveMessage({
+        type: "error",
+        text: "Add a remark explaining the rejection - the officer sees it, and it is kept in the approval history.",
+      });
+      return;
+    }
+
+    setDecidingLeaveId(leaveId);
+    setLeaveMessage({ type: "", text: "" });
     try {
       await apiFetch(`/leave/${leaveId}/decision`, {
         method: "PATCH",
-        body: JSON.stringify({ approve }),
+        body: JSON.stringify({ approve, decision_notes: remarks || null }),
+      });
+      setLeaveRemarks((prev) => {
+        const next = { ...prev };
+        delete next[leaveId];
+        return next;
+      });
+      setLeaveMessage({
+        type: "success",
+        text: `Leave ${approve ? "approved" : "rejected"}. The officer has been notified.`,
       });
       const leaveData: any = await apiFetch("/leave");
       setLeaveRequests(leaveData || []);
+      if (leaveHistoryFor === leaveId) await loadLeaveHistory(leaveId);
     } catch (err: any) {
-      alert(err.message || "Failed to record decision.");
+      // Shown in the page rather than an alert(): the server's refusal is
+      // the useful part ("this officer is not assigned to you", "only an
+      // administrator can change a decision") and an alert box loses it the
+      // moment it is dismissed.
+      setLeaveMessage({ type: "error", text: err.message || "Failed to record decision." });
+    } finally {
+      setDecidingLeaveId(null);
     }
+  };
+
+  const loadLeaveHistory = async (leaveId: string) => {
+    setLeaveHistoryLoading(true);
+    try {
+      const rows: any = await apiFetch(`/leave/${leaveId}/history`);
+      setLeaveHistory(rows || []);
+    } catch (err) {
+      console.error("Failed to fetch leave approval history:", err);
+      setLeaveHistory([]);
+    } finally {
+      setLeaveHistoryLoading(false);
+    }
+  };
+
+  const toggleLeaveHistory = async (leaveId: string) => {
+    if (leaveHistoryFor === leaveId) {
+      setLeaveHistoryFor(null);
+      setLeaveHistory([]);
+      return;
+    }
+    setLeaveHistoryFor(leaveId);
+    await loadLeaveHistory(leaveId);
   };
 
   const handleSubmitEnquiry = async (e: React.FormEvent) => {
@@ -1677,10 +1796,15 @@ export default function Dashboard() {
   // What the sidebar badge on each section adds up. These are the same
   // counts the old per-item badges showed - just rolled up.
   const sectionBadge = (sectionId: string): { count: number; alert?: boolean; live?: boolean } => {
+    // `canApproveLeave`, not a role test: an officer who supervises other
+    // officers must see the count of requests waiting on THEM. Under the old
+    // `admin || manager` test the badge never appeared for them, so a
+    // subordinate's leave request sat unseen until somebody happened to open
+    // the screen.
     const isOversight = user?.role === "admin" || user?.role === "manager";
     if (sectionId === "work") {
       return {
-        count: myOpenTasksCount + (user?.role === "admin" ? pendingPlansCount : 0) + (isOversight ? pendingLeaveCount : 0),
+        count: myOpenTasksCount + (user?.role === "admin" ? pendingPlansCount : 0) + (canApproveLeave ? pendingLeaveCount : 0),
       };
     }
     if (sectionId === "field") {
@@ -1699,6 +1823,10 @@ export default function Dashboard() {
   // everyone else on Weekly Plans, neither of which is an "at a glance"
   // summary of what the role needs to know/do.
   useEffect(() => {
+    // Skipped for HR, who is on their way to /dashboard/hr. Picking a
+    // landing tab here would start this page's data loads for a role that
+    // is about to leave it.
+    if (user?.role === "hr") return;
     if (user && !hasSetLandingTab) {
       // Other pages link here as /dashboard?tab=plans (and &builder=1 for
       // the day-closure form builder). Only tabs this role can actually
@@ -1725,6 +1853,11 @@ export default function Dashboard() {
 
   // Keep the open tab in the address bar so a refresh stays on it.
   useEffect(() => {
+    // Not for HR. This writes the URL with window.history.replaceState,
+    // which goes around the Next router - so it ran after the HR redirect
+    // above and rewrote the address straight back to /dashboard?tab=...,
+    // cancelling it. The redirect looked like it simply did not work.
+    if (user?.role === "hr") return;
     if (!user || !hasSetLandingTab) return;
     try {
       const url = new URL(window.location.href);
@@ -1764,7 +1897,29 @@ export default function Dashboard() {
   const lowStockDealersCount = dealers.filter(d => d.stockLevel === "low" || d.stock_qty < 10).length;
   const pendingPlansCount = plans.filter(p => p.status === "pending").length;
   const pendingIssuesCount = issues.filter(i => i.status === "pending").length;
-  const pendingLeaveCount = leaveRequests.filter(l => l.status === "pending").length;
+  // --- Who is a supervisor -------------------------------------------------
+  //
+  // A supervisor is somebody with officers assigned to them: a fact about the
+  // reporting line, not about the role string. The admin can make any officer
+  // a supervisor and their role stays "field_officer" - and since the October
+  // role merge there is no role that marks a senior officer at all, so every
+  // `role === "manager"` test would hide their own team from them.
+  //
+  // isAdmin stays separate because the admin keeps complete visibility and
+  // the override authority, which a supervisor does not have.
+  const isAdmin = user?.role === "admin";
+  const isSupervisor = assignedOfficers.length > 0;
+  const canApproveLeave = isAdmin || isSupervisor;
+
+  // Pending requests belonging to somebody else - what the badge should
+  // count. Including your own would show a number the person cannot act on,
+  // since nobody decides their own leave.
+  const pendingLeaveCount = leaveRequests.filter(
+    l => l.status === "pending" && l.officer_id !== user?.id
+  ).length;
+  const myPendingLeaveCount = leaveRequests.filter(
+    l => l.status === "pending" && l.officer_id === user?.id
+  ).length;
   const openEnquiriesCount = enquiries.filter(e => e.status === "open").length;
   const myOpenTasksCount = (user?.role === "admin" || user?.role === "manager")
     ? tasks.filter(t => t.status !== "done" && t.status !== "cancelled").length
@@ -1913,6 +2068,19 @@ export default function Dashboard() {
     if (baseUrl.startsWith("/")) {
       baseUrl = window.location.origin + baseUrl;
     }
+    // The alerts feed is supervisory: battery-critical, mock-location and
+    // territory-violation alerts ABOUT officers. The server now admits only
+    // an admin or somebody with officers assigned to them, and refuses
+    // everyone else with close code 1008.
+    //
+    // Without this guard every field officer's dashboard opens a socket the
+    // server was always going to refuse, which the browser reports as a
+    // failed WebSocket connection in the console on every page load. A
+    // permanent red error on a screen that is working correctly trains
+    // people to ignore the console, which is where the next real problem
+    // will appear.
+    if (!canApproveLeave) return;
+
     let wsUrl = baseUrl.endsWith("/") ? baseUrl.slice(0, -1) + "/ws/alerts" : baseUrl + "/ws/alerts";
     wsUrl = wsUrl.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
     if (typeof window !== "undefined") {
@@ -1975,7 +2143,12 @@ export default function Dashboard() {
       isCleaningUp = true;
       ws.close();
     };
-  }, []);
+    // `canApproveLeave` MUST be in this list. It is derived from
+    // assignedOfficers, which arrives from the API after mount, so on the
+    // first run it is still false. With an empty dependency list the effect
+    // would run exactly once - while the answer was still "no" - and the
+    // socket would never open for anybody, supervisors included.
+  }, [canApproveLeave]);
 
   const [selectedMarker, setSelectedMarker] = useState<any | null>(null);
 
@@ -3891,7 +4064,14 @@ export default function Dashboard() {
           {activeTab === "leave" && (
             <div className="space-y-6">
               <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-100">
-                <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2"><CalendarOff className="text-green-700" /> {(user?.role === "admin" || user?.role === "manager") ? "Leave Approvals" : "My Leave"}</h2>
+                <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2"><CalendarOff className="text-green-700" /> {canApproveLeave ? "Leave Approvals" : "My Leave"}</h2>
+                {canApproveLeave && (
+                  <p className="text-xs text-slate-500 mt-1">
+                    {isAdmin
+                      ? "Every officer's leave. You can also change a decision a supervisor has already made - the original is kept in the approval history."
+                      : `Your own leave, and that of the ${assignedOfficers.length} officer${assignedOfficers.length === 1 ? "" : "s"} assigned to you. A decision you record can only be changed by an administrator.`}
+                  </p>
+                )}
                 {(user?.role === "field_officer") && (
                   <p className="text-xs text-slate-500 mt-1">Planned leave needs at least 2 days&apos; notice; emergency leave needs at least 2 hours&apos; notice.</p>
                 )}
@@ -3955,31 +4135,92 @@ export default function Dashboard() {
                 </form>
               )}
 
+              {/* Assigned Officers - only for somebody who has a team.
+                  Rendered from the reporting line, so a supervising officer
+                  sees it even though their role is "field_officer" like
+                  everybody else's. */}
+              {isSupervisor && (
+                <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-100">
+                  <div className="flex items-center justify-between mb-4">
+                    <h3 className="font-bold text-slate-800 text-md flex items-center gap-2">
+                      <Users className="w-4 h-4 text-green-700" /> Assigned Officers
+                    </h3>
+                    <span className="text-xs text-slate-400">{assignedOfficers.length} assigned to you</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {assignedOfficers.map((o) => (
+                      <div key={o.id} className="p-3 border border-slate-200 rounded-lg">
+                        <p className="font-semibold text-slate-800 text-sm">{o.full_name}</p>
+                        <p className="text-xs text-slate-500">
+                          {roleName(o.role)}{o.employee_id ? ` · ${o.employee_id}` : ""}
+                        </p>
+                        <div className="flex flex-wrap gap-1.5 mt-2">
+                          {!o.is_active && (
+                            <span className="inline-flex px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 text-[11px] font-semibold">inactive</span>
+                          )}
+                          {o.supervises_others && (
+                            <span className="inline-flex px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[11px] font-semibold">supervises others</span>
+                          )}
+                          {o.pending_leave_count > 0 && (
+                            <span className="inline-flex px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[11px] font-semibold">
+                              {o.pending_leave_count} leave pending
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-xs text-slate-400 mt-4">
+                    Assignments are made by an administrator in User Management. An officer who
+                    supervises others has their own team below them, and you see that team too.
+                  </p>
+                </div>
+              )}
+
+              {canApproveLeave && leaveMessage.text && (
+                <p className={`text-xs font-medium ${leaveMessage.type === "error" ? "text-red-600" : "text-green-700"}`}>
+                  {leaveMessage.text}
+                </p>
+              )}
+
               <div className="bg-white rounded-xl shadow-sm border border-slate-100 overflow-hidden">
                 <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-100 text-xs font-semibold text-slate-500 uppercase">
-                      {(user?.role === "admin" || user?.role === "manager") && <th className="px-6 py-4">Officer</th>}
+                      {canApproveLeave && <th className="px-6 py-4">Officer</th>}
                       <th className="px-6 py-4">Type</th>
                       <th className="px-6 py-4">Dates</th>
                       <th className="px-6 py-4">Reason</th>
                       <th className="px-6 py-4">Status</th>
-                      {(user?.role === "admin" || user?.role === "manager") && <th className="px-6 py-4">Actions</th>}
+                      <th className="px-6 py-4">{canApproveLeave ? "Decision" : "History"}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-sm text-slate-600">
                     {leaveRequests.length === 0 && (
                       <tr><td colSpan={6} className="px-6 py-10 text-center text-slate-400 text-sm">No leave requests yet.</td></tr>
                     )}
-                    {leaveRequests.map((l) => (
-                      <tr key={l.id}>
-                        {(user?.role === "admin" || user?.role === "manager") && (
-                          <td className="px-6 py-4 font-bold text-slate-800">{l.officer_name}</td>
+                    {leaveRequests.map((l) => {
+                      const isMine = l.officer_id === user?.id;
+                      // Nobody decides their own request - the server refuses
+                      // it with a 403, so offering the buttons would only
+                      // produce an error the person cannot act on. An admin
+                      // may revisit a settled request; a supervisor may not.
+                      const mayDecide =
+                        canApproveLeave && !isMine && (l.status === "pending" || isAdmin);
+                      const isHistoryOpen = leaveHistoryFor === l.id;
+                      return (
+                      <React.Fragment key={l.id}>
+                      <tr className={isMine && canApproveLeave ? "bg-slate-50/60" : undefined}>
+                        {canApproveLeave && (
+                          <td className="px-6 py-4 font-bold text-slate-800">
+                            {l.officer_name}
+                            {isMine && <span className="ml-2 text-[10px] font-semibold text-slate-400 uppercase">You</span>}
+                          </td>
                         )}
                         <td className="px-6 py-4 capitalize">{l.leave_type}</td>
                         <td className="px-6 py-4">{l.start_date} → {l.end_date}</td>
-                        <td className="px-6 py-4 max-w-xs truncate">{l.reason}</td>
+                        <td className="px-6 py-4 max-w-xs truncate" title={l.reason}>{l.reason}</td>
                         <td className="px-6 py-4">
                           <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-semibold ${
                             l.status === "approved" ? "bg-green-100 text-green-800"
@@ -3988,21 +4229,97 @@ export default function Dashboard() {
                           }`}>
                             {l.status}
                           </span>
+                          {l.status !== "pending" && l.decided_by_name && (
+                            <span className="block mt-1 text-[11px] text-slate-400">by {l.decided_by_name}</span>
+                          )}
                         </td>
-                        {(user?.role === "admin" || user?.role === "manager") && (
-                          <td className="px-6 py-4">
-                            {l.status === "pending" ? (
-                              <div className="flex gap-2">
-                                <button onClick={() => handleLeaveDecision(l.id, true)} className="px-2 py-1 bg-green-700 hover:bg-green-800 text-white text-xs font-bold rounded-lg">Approve</button>
-                                <button onClick={() => handleLeaveDecision(l.id, false)} className="px-2 py-1 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-lg">Reject</button>
+                        <td className="px-6 py-4 align-top">
+                          {mayDecide ? (
+                            <div className="space-y-2 min-w-[230px]">
+                              <textarea
+                                rows={2}
+                                value={leaveRemarks[l.id] || ""}
+                                onChange={(e) => setLeaveRemarks({ ...leaveRemarks, [l.id]: e.target.value })}
+                                placeholder={l.status === "pending" ? "Remarks (required to reject)" : "Reason for changing this decision"}
+                                className="w-full px-2 py-1.5 bg-white text-slate-900 border border-slate-200 rounded-lg text-xs focus:outline-none focus:border-green-600"
+                              />
+                              <div className="flex flex-wrap gap-2">
+                                <button
+                                  onClick={() => handleLeaveDecision(l.id, true)}
+                                  disabled={decidingLeaveId === l.id}
+                                  className="px-2 py-1 bg-green-700 hover:bg-green-800 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg"
+                                >
+                                  {l.status === "approved" ? "Keep approved" : "Approve"}
+                                </button>
+                                <button
+                                  onClick={() => handleLeaveDecision(l.id, false)}
+                                  disabled={decidingLeaveId === l.id}
+                                  className="px-2 py-1 bg-red-600 hover:bg-red-700 disabled:bg-slate-300 text-white text-xs font-bold rounded-lg"
+                                >
+                                  {l.status === "rejected" ? "Keep rejected" : "Reject"}
+                                </button>
+                                <button
+                                  onClick={() => toggleLeaveHistory(l.id)}
+                                  className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-lg"
+                                >
+                                  {isHistoryOpen ? "Hide history" : "History"}
+                                </button>
                               </div>
+                              {l.status !== "pending" && isAdmin && (
+                                <p className="text-[11px] text-amber-700">
+                                  Already {l.status} by {l.decided_by_name || "a supervisor"}. Changing it is recorded as an override.
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <button
+                              onClick={() => toggleLeaveHistory(l.id)}
+                              disabled={l.status === "pending"}
+                              className="px-2 py-1 bg-slate-100 hover:bg-slate-200 disabled:bg-transparent disabled:text-slate-300 text-slate-700 text-xs font-semibold rounded-lg"
+                            >
+                              {l.status === "pending" ? "Awaiting decision" : isHistoryOpen ? "Hide history" : "View history"}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                      {isHistoryOpen && (
+                        <tr className="bg-slate-50">
+                          <td colSpan={canApproveLeave ? 6 : 5} className="px-6 py-4">
+                            <p className="text-xs font-bold text-slate-600 uppercase mb-2">Approval history</p>
+                            {leaveHistoryLoading ? (
+                              <p className="text-xs text-slate-400">Loading…</p>
+                            ) : leaveHistory.length === 0 ? (
+                              <p className="text-xs text-slate-400">No decision has been recorded on this request yet.</p>
                             ) : (
-                              <span className="text-[11px] text-slate-400">by {l.decided_by_name || "-"}</span>
+                              <ol className="space-y-2">
+                                {leaveHistory.map((h) => (
+                                  <li key={h.id} className="flex flex-wrap items-baseline gap-2 text-xs">
+                                    <span className={`inline-flex px-2 py-0.5 rounded-full font-semibold ${
+                                      h.status === "approved" ? "bg-green-100 text-green-800" : "bg-red-100 text-red-700"
+                                    }`}>
+                                      {h.status}
+                                    </span>
+                                    {h.is_override && (
+                                      <span className="inline-flex px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-semibold">override</span>
+                                    )}
+                                    <span className="font-semibold text-slate-700">{h.decided_by_name || h.decided_by}</span>
+                                    {h.decided_by_role && (
+                                      <span className="text-slate-400">({roleName(h.decided_by_role)})</span>
+                                    )}
+                                    <span className="text-slate-400">
+                                      {h.decided_at ? new Date(h.decided_at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "—"}
+                                    </span>
+                                    {h.remarks && <span className="text-slate-600 italic">&ldquo;{h.remarks}&rdquo;</span>}
+                                  </li>
+                                ))}
+                              </ol>
                             )}
                           </td>
-                        )}
-                      </tr>
-                    ))}
+                        </tr>
+                      )}
+                      </React.Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
                 </div>
@@ -4923,17 +5240,33 @@ export default function Dashboard() {
                   <h3 className="font-bold text-slate-800 text-md">Configure Assignments: {assigningUser.full_name}</h3>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div>
-                      <label className="block text-xs font-semibold text-slate-600 mb-1">Reporting Manager</label>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">Reports To (Supervisor)</label>
                       <select
                         value={formManagerId}
                         onChange={(e) => setFormManagerId(e.target.value)}
                         className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-1 focus:ring-green-700"
                       >
-                        <option value="">No Reporting Manager</option>
+                        <option value="">No supervisor</option>
+                        {/* Any active user may be a supervisor, not only a
+                            "manager" or "admin".
+                            This list was filtered to those two roles, which
+                            is what made it impossible to put officers under
+                            a designated officer at all - the database column
+                            allowed it, the dropdown did not offer it. Since
+                            sales_officer was merged into field_officer there
+                            is no role that marks a senior officer either, so
+                            filtering by role cannot express this.
+                            The person being edited is excluded: reporting to
+                            yourself is refused server-side, so offering it
+                            would only produce an error. Deeper loops are
+                            refused server-side too, with a message naming
+                            the problem. */}
                         {usersList
-                          .filter(u => u.role === "manager" || u.role === "admin")
+                          .filter(u => u.is_active && u.id !== assigningUser.id)
                           .map(u => (
-                            <option key={u.id} value={u.id}>{u.full_name} ({roleName(u.role)})</option>
+                            <option key={u.id} value={u.id}>
+                              {u.full_name} ({roleName(u.role)}{u.employee_id ? ` · ${u.employee_id}` : ""})
+                            </option>
                           ))}
                       </select>
                     </div>
@@ -5154,6 +5487,14 @@ export default function Dashboard() {
                           <th className="p-4">Employee ID</th>
                           <th className="p-4">Phone</th>
                           <th className="p-4">Role</th>
+                          {/* The admin's complete view of the hierarchy.
+                              Without these two columns the reporting line is
+                              only visible one user at a time inside the
+                              Assign panel, so there is no way to see who
+                              supervises whom, or to spot an officer nobody
+                              is responsible for. */}
+                          <th className="p-4">Reports To</th>
+                          <th className="p-4">Team</th>
                           {!isArchivedTab && <th className="p-4">Work mode</th>}
                           <th className="p-4">Status</th>
                           <th className="p-4 text-right">Actions</th>
@@ -5181,6 +5522,31 @@ export default function Dashboard() {
                               <span className="px-2.5 py-0.5 text-xs font-medium bg-slate-100 rounded-full text-slate-800 capitalize">
                                 {roleName(u.role)}
                               </span>
+                            </td>
+                            <td className="p-4 text-slate-600">
+                              {u.manager_id
+                                ? (usersList.find(m => m.id === u.manager_id)?.full_name
+                                   // The supervisor may be archived, or
+                                   // filtered out of this view, so a missing
+                                   // name is reported as such rather than
+                                   // shown as "no supervisor".
+                                   || <span className="text-slate-400 italic">not in this list</span>)
+                                : <span className="text-slate-400">—</span>}
+                            </td>
+                            <td className="p-4">
+                              {(() => {
+                                const reports = usersList.filter(x => x.manager_id === u.id);
+                                return reports.length > 0 ? (
+                                  <span
+                                    title={reports.map(r => r.full_name).join(", ")}
+                                    className="px-2 py-0.5 text-xs font-semibold bg-green-50 text-green-800 rounded-full"
+                                  >
+                                    {reports.length} officer{reports.length === 1 ? "" : "s"}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                );
+                              })()}
                             </td>
                             {!isArchivedTab && (
                               <td className="p-4 text-xs text-slate-600">

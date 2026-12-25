@@ -6,8 +6,9 @@ import { useRouter } from "next/navigation";
 import {
   ArrowLeft, Users, ShoppingCart, ClipboardList, Plus, CheckCircle,
   AlertTriangle, Search, Filter,
-} from "lucide-react";
+  Download } from "lucide-react";
 import { apiFetch } from "@/lib/api/client";
+import { downloadAuthenticatedFile } from "@/lib/api/download";
 import { useAuth } from "@/lib/auth-context";
 import SectionTabs, { usePageTab, rememberPageTab } from "@/components/SectionTabs";
 
@@ -242,6 +243,70 @@ export default function FieldNetworkPage() {
     } catch (err) {
       console.error("Failed to filter dealers:", err);
       setDataLoadError("Couldn't apply dealer filters — try refreshing.");
+    }
+  };
+
+  // Export
+  //
+  // The file must contain exactly what the screen is showing, so these send
+  // the SAME filter values the Apply button sends. An export that quietly
+  // differs from the list the person was looking at is worse than none -
+  // they will forward it and act on it without re-checking.
+  //
+  // The date window is read as IST on the server, which is the day the
+  // person means when they pick it.
+  // ------------------------------------------------------------------
+  const API_BASE =
+    process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:8000/api/v1";
+
+  const [exportingFarmers, setExportingFarmers] = useState(false);
+  const [exportingDealers, setExportingDealers] = useState(false);
+  const [exportError, setExportError] = useState("");
+
+  /** A name that says what is in the file, so saved copies stay tellable apart. */
+  const exportFilename = (prefix: string, from: string, to: string, ...extra: string[]) => {
+    const bits = [prefix, ...extra.filter(Boolean).map((e) => e.replace(/[^A-Za-z0-9_-]+/g, "-"))];
+    bits.push(from || to ? `${from || "start"}_to_${to || "today"}` : new Date().toISOString().slice(0, 10));
+    return `${bits.join("_")}.xlsx`;
+  };
+
+  const handleExportFarmers = async () => {
+    setExportingFarmers(true);
+    setExportError("");
+    try {
+      const params = new URLSearchParams();
+      if (farmerFilterDistrict) params.set("district", farmerFilterDistrict);
+      if (farmerFilterCrop) params.set("crop", farmerFilterCrop);
+      if (farmerFilterDateFrom) params.set("date_from", farmerFilterDateFrom);
+      if (farmerFilterDateTo) params.set("date_to", farmerFilterDateTo);
+      await downloadAuthenticatedFile(
+        `${API_BASE}/field-network/farmers/export?${params.toString()}`,
+        exportFilename("farmers", farmerFilterDateFrom, farmerFilterDateTo, farmerFilterDistrict, farmerFilterCrop)
+      );
+    } catch (err: any) {
+      setExportError(err?.message || "Couldn't export the farmer list.");
+    } finally {
+      setExportingFarmers(false);
+    }
+  };
+
+  const handleExportDealers = async () => {
+    setExportingDealers(true);
+    setExportError("");
+    try {
+      const params = new URLSearchParams();
+      if (dealerFilterDistrict) params.set("district", dealerFilterDistrict);
+      if (dealerFilterStatus) params.set("status_filter", dealerFilterStatus);
+      if (dealerFilterDateFrom) params.set("date_from", dealerFilterDateFrom);
+      if (dealerFilterDateTo) params.set("date_to", dealerFilterDateTo);
+      await downloadAuthenticatedFile(
+        `${API_BASE}/field-network/dealers/export?${params.toString()}`,
+        exportFilename("dealers", dealerFilterDateFrom, dealerFilterDateTo, dealerFilterDistrict, dealerFilterStatus)
+      );
+    } catch (err: any) {
+      setExportError(err?.message || "Couldn't export the dealer list.");
+    } finally {
+      setExportingDealers(false);
     }
   };
 
@@ -575,13 +640,30 @@ export default function FieldNetworkPage() {
                   <Search className="absolute left-3 top-2.5 w-4 h-4 text-slate-400" />
                   <input type="text" placeholder="Search farmers..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} className="pl-9 pr-4 py-2 bg-slate-100 border border-slate-200 rounded-lg text-sm text-slate-700 focus:outline-none w-64" />
                 </div>
-                <button
-                  onClick={() => setShowFarmerFilters((v) => !v)}
-                  className="flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 text-sm font-semibold rounded-lg"
-                >
-                  <Filter className="w-4 h-4" /> Filters
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setShowFarmerFilters((v) => !v)}
+                    className="flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 text-sm font-semibold rounded-lg"
+                  >
+                    <Filter className="w-4 h-4" /> Filters
+                  </button>
+                  <button
+                    onClick={handleExportFarmers}
+                    disabled={exportingFarmers}
+                    title="Download the farmers currently listed, as an Excel file"
+                    className="flex items-center gap-1.5 px-3 py-2 bg-green-700 hover:bg-green-800 disabled:opacity-60 text-white text-sm font-semibold rounded-lg"
+                  >
+                    <Download className="w-4 h-4" />
+                    {exportingFarmers ? "Exporting…" : "Export Excel"}
+                  </button>
+                </div>
               </div>
+
+              {exportError && (
+                <p className="mt-3 text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                  {exportError}
+                </p>
+              )}
 
               {/* Section 14: filters collapsed behind a button rather than
                   permanently on-screen. */}
@@ -605,6 +687,7 @@ export default function FieldNetworkPage() {
                   </div>
                   <button onClick={applyFarmerFilters} className="px-4 py-2 bg-green-700 hover:bg-green-800 text-white text-sm font-semibold rounded-lg">Apply</button>
                   <button onClick={clearFarmerFilters} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 text-sm font-semibold rounded-lg">Clear</button>
+                  <p className="basis-full text-xs text-slate-400 mt-1">Export Excel downloads the farmers matching these filters.</p>
                 </div>
               )}
             </div>
@@ -1031,13 +1114,30 @@ export default function FieldNetworkPage() {
             <div className="bg-white p-4 rounded-xl shadow-sm border border-slate-100">
               <div className="flex items-center justify-between">
                 <h3 className="text-md font-bold text-slate-800 flex items-center gap-2"><ShoppingCart className="text-green-700 w-5 h-5" /> Dealer Network</h3>
-                <button
-                  onClick={() => setShowDealerFilters((v) => !v)}
-                  className="flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 text-sm font-semibold rounded-lg"
-                >
-                  <Filter className="w-4 h-4" /> Filters
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setShowDealerFilters((v) => !v)}
+                    className="flex items-center gap-1.5 px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 text-sm font-semibold rounded-lg"
+                  >
+                    <Filter className="w-4 h-4" /> Filters
+                  </button>
+                  <button
+                    onClick={handleExportDealers}
+                    disabled={exportingDealers}
+                    title="Download the dealers currently listed, as an Excel file"
+                    className="flex items-center gap-1.5 px-3 py-2 bg-green-700 hover:bg-green-800 disabled:opacity-60 text-white text-sm font-semibold rounded-lg"
+                  >
+                    <Download className="w-4 h-4" />
+                    {exportingDealers ? "Exporting…" : "Export Excel"}
+                  </button>
+                </div>
               </div>
+
+              {exportError && (
+                <p className="mt-3 text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                  {exportError}
+                </p>
+              )}
 
               {showDealerFilters && (
                 <div className="flex flex-wrap items-end gap-3 mt-4 pt-4 border-t border-slate-100">
@@ -1065,6 +1165,7 @@ export default function FieldNetworkPage() {
                   </div>
                   <button onClick={applyDealerFilters} className="px-4 py-2 bg-green-700 hover:bg-green-800 text-white text-sm font-semibold rounded-lg">Apply</button>
                   <button onClick={clearDealerFilters} className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 text-sm font-semibold rounded-lg">Clear</button>
+                  <p className="basis-full text-xs text-slate-400 mt-1">Export Excel downloads the dealers matching these filters.</p>
                 </div>
               )}
             </div>

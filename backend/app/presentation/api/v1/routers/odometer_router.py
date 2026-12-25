@@ -25,6 +25,11 @@ from app.core.container import get_redis
 from app.domain.exceptions.domain_exceptions import InvalidTokenException
 from app.domain.value_objects.role import Role
 from app.infrastructure.audit.audit_log import write_audit_log
+from app.application.services.officer_scope import (
+    can_view_officer,
+    restrict_to_ids,
+    visible_officer_ids,
+)
 from app.infrastructure.config.company_time import company_now, company_today, company_tz
 from app.infrastructure.config.settings import get_settings
 from app.infrastructure.database.session import get_db_session
@@ -212,7 +217,9 @@ async def reading_photo(
     )).first()
     if not r:
         raise HTTPException(status_code=404, detail="Photo not found.")
-    if claims.role not in ("admin", "manager") and claims.user_id != r.user_id:
+    # Was a role check: any manager could open any officer's odometer
+    # photo, including other teams'. A role is not a scope.
+    if not await can_view_officer(session, claims, r.user_id):
         raise HTTPException(status_code=403, detail="Not authorized to view this photo.")
     path = os.path.join(ODO_DIR, os.path.basename(r.filename))
     if not os.path.isfile(path):
@@ -237,7 +244,7 @@ async def download_all(
     user_id: Optional[uuid.UUID] = None,
 ):
     claims = await _token_claims(token, redis)
-    if claims.role not in ("admin", "manager"):
+    if claims.role not in ("admin", "manager", Role.HR.value):
         raise HTTPException(status_code=403, detail="Not authorized.")
     date_to = date_to or company_today()
     date_from = date_from or (date_to - timedelta(days=6))
@@ -247,6 +254,11 @@ async def download_all(
     if user_id:
         q += " AND o.user_id = :u"
         params["u"] = user_id
+    # Scope, not just role. This zipped up EVERY officer's odometer photos
+    # for any manager who asked - the user_id parameter narrowed it only
+    # if the caller chose to pass one.
+    allowed = await visible_officer_ids(session, claims)
+    q, params = restrict_to_ids(q, params, "o.user_id", allowed)
     rows = (await session.execute(text(q + " ORDER BY o.reading_date, u.full_name, o.kind"), params)).all()
 
     def _build() -> bytes:

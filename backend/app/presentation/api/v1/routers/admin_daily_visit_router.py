@@ -41,11 +41,40 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.value_objects.role import Role
 from app.infrastructure.database.session import get_db_session
-from app.presentation.api.v1.dependencies import require_role
+from app.application.services.officer_scope import can_view_officer, visible_officer_ids
+from app.presentation.api.v1.dependencies import TeamAccess, require_role
 
 router = APIRouter(prefix="/admin/daily-visits", tags=["admin-daily-visits"])
 
-_AdminOrManager = Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER))]
+# Admission: an admin, or anybody with officers reporting to them. What
+# they then see is scoped to their own team inside each endpoint - the gate
+# and the filter are separate, and both are needed.
+_TeamScoped = TeamAccess
+
+
+async def _assert_can_view_visit(
+    visit_id: uuid.UUID, current_user, session: AsyncSession
+) -> None:
+    """Refuse a single visit belonging outside the caller's team.
+
+    The list endpoint filters by officer, but these single-record endpoints
+    fetch straight by visit id, so without this a supervisor who knows (or
+    guesses) a visit id could read any officer's full daily report and
+    export it as a PDF. A filtered list screen is not an access control if
+    the detail route behind it is unguarded.
+    """
+    row = (
+        await session.execute(
+            text("SELECT user_id FROM visits WHERE id = :id"), {"id": visit_id}
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Visit not found.")
+    if not await can_view_officer(session, current_user, row.user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This visit belongs to an officer who is not assigned to you.",
+        )
 
 
 class DailyVisitListItem(BaseModel):
@@ -73,7 +102,7 @@ class DailyVisitListResponse(BaseModel):
 
 @router.get("", response_model=DailyVisitListResponse)
 async def list_daily_visits(
-    current_user: _AdminOrManager,
+    current_user: _TeamScoped,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
@@ -101,7 +130,19 @@ async def list_daily_visits(
     offset: int = 0,
 ) -> DailyVisitListResponse:
     where_clauses: list[str] = ["1=1"]
+    # Team scope goes on FIRST, before any user-supplied filter, so nothing
+    # added later can widen it. A supervisor sees the daily visits of the
+    # officers assigned to them; an admin sees all of them.
+    #
+    # This also covers the Excel export on this router, which calls
+    # list_daily_visits directly - which is why the filter assembly is
+    # shared rather than duplicated.
+    _allowed = await visible_officer_ids(session, current_user)
+    if _allowed is not None:
+        where_clauses.append("v.user_id = ANY(:visible_officer_ids)")
     params: dict[str, Any] = {}
+    if _allowed is not None:
+        params["visible_officer_ids"] = sorted(_allowed)
 
     if only_day_closures:
         # Scopes to visits that ARE a day closure record (i.e. have a
@@ -209,7 +250,11 @@ async def list_daily_visits(
         LEFT JOIN visit_sales vs ON vs.visit_id = v.id
     """
 
-    count_result = await session.execute(text(f"SELECT COUNT(*) {base_from} WHERE {where_sql}").bindparams(**params))
+    # execute(text, params) rather than bindparams throughout: the officer
+    # id list has to reach asyncpg as an array for `= ANY(...)`.
+    count_result = await session.execute(
+        text(f"SELECT COUNT(*) {base_from} WHERE {where_sql}"), params
+    )
     total = count_result.scalar() or 0
 
     list_params = {**params, "limit": limit, "offset": offset}
@@ -227,7 +272,8 @@ async def list_daily_visits(
             ORDER BY v.start_time DESC
             LIMIT :limit OFFSET :offset
             """
-        ).bindparams(**list_params)
+        ),
+        list_params,
     )
     items = [
         DailyVisitListItem(
@@ -466,9 +512,10 @@ async def _assemble_visit_detail(visit_id: uuid.UUID, session: AsyncSession) -> 
 @router.get("/{visit_id}")
 async def get_daily_visit_detail(
     visit_id: uuid.UUID,
-    current_user: _AdminOrManager,
+    current_user: _TeamScoped,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict:
+    await _assert_can_view_visit(visit_id, current_user, session)
     detail = await _assemble_visit_detail(visit_id, session)
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Visit not found.")
@@ -507,7 +554,7 @@ def _join(values: list[str]) -> str:
 
 @router.get("/export/excel")
 async def export_daily_visits_excel(
-    current_user: _AdminOrManager,
+    current_user: _TeamScoped,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
@@ -603,9 +650,10 @@ async def export_daily_visits_excel(
 @router.get("/{visit_id}/export/pdf")
 async def export_daily_visit_pdf(
     visit_id: uuid.UUID,
-    current_user: _AdminOrManager,
+    current_user: _TeamScoped,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> StreamingResponse:
+    await _assert_can_view_visit(visit_id, current_user, session)
     detail = await _assemble_visit_detail(visit_id, session)
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Visit not found.")

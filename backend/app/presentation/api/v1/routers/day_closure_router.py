@@ -959,7 +959,7 @@ async def download_dealer_stock_report(
         ]
 
     title = f"Stock left in dealers' shops - {label}"
-    stamp = date.today().isoformat()
+    stamp = company_today().isoformat()
     if fmt == "pdf":
         return Response(
             content=render_pdf(rows, title), media_type="application/pdf",

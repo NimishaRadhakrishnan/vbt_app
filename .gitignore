@@ -46,3 +46,6 @@ debug_*.log
 # Local Android builds (tens of MB each)
 mobile/build-*.apk
 *.apk
+
+# Officer-submitted photos and documents. Never in git.
+backend/uploads/

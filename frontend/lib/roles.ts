@@ -6,6 +6,8 @@
 export function roleName(role: string | null | undefined): string {
   if (!role) return "";
   if (role === "field_officer") return "Officer";
+  // An acronym, so the title-casing below would render it "Hr".
+  if (role === "hr") return "HR";
   return role
     .split("_")
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1))

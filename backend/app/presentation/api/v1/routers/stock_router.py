@@ -260,6 +260,12 @@ class LedgerEntry(BaseModel):
     # went to (the farmer or dealer of the visit, or the farmer registered).
     balance_after: float | None = None
     context: str | None = None
+    # Who recorded the movement - for an allocation, the admin who issued
+    # the stock. Required by the allocation-history specification
+    # ("officer, product, quantity, date and admin details"); the column
+    # existed on stock_ledger all along but never reached the response.
+    recorded_by: uuid.UUID | None = None
+    recorded_by_name: str | None = None
 
 
 class AllocationInput(BaseModel):
@@ -486,6 +492,14 @@ async def get_ledger(
         SELECT sl.id, sl.product_id, p.name AS product_name, u.full_name AS officer_name,
                sl.qty_delta, sl.movement_type, sl.ref_type, sl.ref_id,
                sl.remarks, sl.created_at, sl.balance_after,
+               -- Who recorded the movement. For an allocation that is the
+               -- admin who issued the stock, which the allocation history is
+               -- required to show: `stock_ledger.created_by` has always held
+               -- it, it was simply never joined, so every history screen
+               -- showed what moved and to whom but not who sent it.
+               -- LEFT JOIN because older rows may predate created_by.
+               issuer.full_name AS recorded_by_name,
+               sl.created_by AS recorded_by,
                COALESCE(fv.name, dv.name, fr.name) AS context
         FROM (
             SELECT l.*, SUM(l.qty_delta) OVER (
@@ -496,6 +510,7 @@ async def get_ledger(
         ) sl
         JOIN products p ON p.id = sl.product_id
         JOIN users u ON u.id = sl.officer_id
+        LEFT JOIN users issuer ON issuer.id = sl.created_by
         LEFT JOIN visits v ON sl.ref_type = 'visit' AND v.id = sl.ref_id
         LEFT JOIN farmers fv ON fv.id = v.farmer_id
         LEFT JOIN dealers dv ON dv.id = v.dealer_id
@@ -536,6 +551,13 @@ async def get_ledger(
             created_at=r.created_at,
             balance_after=float(r.balance_after) if r.balance_after is not None else None,
             context=r.context,
+            # Added to the SELECT above AND here. The model is built field by
+            # field rather than from the row mapping, so a column added only
+            # to the query arrives as the field default - null - and looks
+            # exactly like "this movement has no recorded author". The query
+            # and this constructor have to be changed together.
+            recorded_by=r.recorded_by,
+            recorded_by_name=r.recorded_by_name,
         )
         for r in result.all()
     ]

@@ -16,7 +16,12 @@ from app.application.use_cases.visit_use_case import VisitUseCase
 from app.core.container import get_visit_use_case
 from app.domain.value_objects.role import Role
 from app.infrastructure.database.session import get_db_session
-from app.presentation.api.v1.dependencies import CurrentUser, require_role
+from app.application.services.officer_scope import (
+    can_view_officer,
+    restrict_to_ids,
+    visible_officer_ids,
+)
+from app.presentation.api.v1.dependencies import CurrentUser, TeamAccess, require_role
 from app.presentation.api.v1.routers.stock_router import get_balance, record_movement
 from app.presentation.schemas.visit_schemas import (
     EndVisitRequest,
@@ -203,10 +208,16 @@ async def get_history(
     limit: int = 50,
     offset: int = 0,
 ) -> list[VisitResponse]:
-    is_privileged = current_user.role in (Role.ADMIN.value, Role.MANAGER.value)
-    if officer_id is not None and officer_id != current_user.user_id and not is_privileged:
+    # Asking for somebody else's history is allowed only for an officer in
+    # the caller's own reporting line.
+    #
+    # Note the silent fallback that used to be here: an unprivileged caller
+    # passing their OWN officer_id fell through to `current_user.user_id`,
+    # which was right by accident. Asking the scope helper makes the allowed
+    # case explicit rather than relying on that.
+    if officer_id is not None and officer_id != current_user.user_id and not await can_view_officer(session, current_user, officer_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view this officer's visit history.")
-    effective_user_id = officer_id if (officer_id is not None and is_privileged) else current_user.user_id
+    effective_user_id = officer_id if officer_id is not None else current_user.user_id
 
     result = await use_case.get_visit_history(effective_user_id, limit=limit, offset=offset)
     return [await _to_response(v, session) for v in result]
@@ -214,14 +225,24 @@ async def get_history(
 
 @router.get("/trials")
 async def list_trials(
-    current_user: Annotated[object, Depends(require_role(Role.ADMIN, Role.MANAGER))],
+    current_user: TeamAccess,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     officer_id: Optional[uuid.UUID] = None,
     month: Optional[str] = None,  # "YYYY-MM"
 ) -> list[dict]:
     """"All trials this month" / leftover-stock reporting (section 4) -
     a plain filtered query now that trial data is structured instead of
-    free text."""
+    free text.
+
+    Scoped to the caller's team. "All trials" means all the trials they
+    are responsible for; an admin still gets the company.
+
+    The scoping was lost in the same merge that broke list_tasks: this
+    read `require_role(Role.ADMIN, Role.MANAGER)` with no filter, so every
+    manager saw every other manager's officers' trial data. Less severe
+    than the task leak, because it needed a privileged role - but it is
+    the same mistake and it is restored the same way.
+    """
     query = """
         SELECT v.id AS visit_id, v.user_id, u.full_name AS officer_name, v.start_time,
                vtp.product_id, p.name AS product_name, vtp.quantity_given, vtp.quantity_leftover
@@ -238,9 +259,14 @@ async def list_trials(
     if month:
         query += " AND to_char(v.start_time, 'YYYY-MM') = :month"
         params["month"] = month
+
+    allowed = await visible_officer_ids(session, current_user)
+    query, params = restrict_to_ids(query, params, "v.user_id", allowed)
     query += " ORDER BY v.start_time DESC"
 
-    result = await session.execute(text(query).bindparams(**params))
+    # execute(text, params) rather than bindparams: the officer id list has
+    # to reach asyncpg as an array for `= ANY(...)`.
+    result = await session.execute(text(query), params)
     return [dict(row._mapping) for row in result.all()]
 
 
@@ -256,8 +282,15 @@ async def kpi_summary(
     now that these are structured columns instead of free text. Officer
     identity is the real user_id (never a typed name), so there's no
     name-variant-splitting to normalize in the first place."""
-    is_privileged = current_user.role in (Role.ADMIN.value, Role.MANAGER.value)
-    target_officer = officer_id if (officer_id and is_privileged) else current_user.user_id
+    # Same rule as the history endpoint: a supervisor may ask for an
+    # officer assigned to them, anybody else gets their own figures.
+    if officer_id and officer_id != current_user.user_id:
+        if not await can_view_officer(session, current_user, officer_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This officer is not assigned to you, so you cannot view their KPI summary.",
+            )
+    target_officer = officer_id or current_user.user_id
     target_month = month or datetime.utcnow().strftime("%Y-%m")
 
     result = await session.execute(
