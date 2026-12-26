@@ -43,6 +43,24 @@ async def _setup(s):
         await set_goal(s, o, "sales_done", 2026, 7, PAISE_GOAL)
         await s.execute(text("""INSERT INTO sales_figure (officer_id, year, month, sales_amount_paise, collection_amount_paise)
             VALUES (:o, 2026, 7, :s, :c)"""), {"o": o, "s": PAISE_GOAL, "c": 700_000 * RUPEE})
+    # POST /kpi/statements/close refuses while ANY active field officer
+    # has no sales figure for the period - correctly, because closing
+    # would give those officers no incentive. This test only ever gave
+    # figures to the two officers it creates, so it passed on an empty
+    # database and failed next to anybody else's - the seeded demo
+    # officers included.
+    #
+    # Zero-filling the rest satisfies the endpoint's precondition
+    # without touching the rule or the assertion: the test still
+    # asserts that close returns 200.
+    await s.execute(text("""
+        INSERT INTO sales_figure (officer_id, year, month, sales_amount_paise, collection_amount_paise)
+        SELECT u.id, 2026, 7, 0, 0
+        FROM users u
+        WHERE u.role = 'field_officer' AND u.is_active = true AND u.is_deleted = false
+          AND NOT EXISTS (SELECT 1 FROM sales_figure f
+                          WHERE f.officer_id = u.id AND f.year = 2026 AND f.month = 7)
+    """))
     await s.commit()
     from app.application.use_cases.kpi_recalculate import ensure_period
     q = await ensure_period(s, "quarter", Q_START)

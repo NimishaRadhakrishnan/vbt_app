@@ -23,6 +23,7 @@ from app.presentation.api.v1.routers.daily_report_router import router as daily_
 from app.presentation.api.v1.routers.health_router import router as health_router
 from app.presentation.api.v1.routers.user_management_router import router as user_management_router
 from app.presentation.api.v1.routers.notification_router import router as notification_router
+from app.presentation.api.v1.routers.diary_note_router import router as diary_note_router
 from app.presentation.api.v1.routers.task_router import router as task_router
 from app.presentation.api.v1.routers.productivity_router import router as productivity_router
 from app.presentation.api.v1.routers.leave_router import router as leave_router
@@ -68,6 +69,7 @@ api_v1_router.include_router(daily_report_router)
 api_v1_router.include_router(user_management_router)
 api_v1_router.include_router(notification_router)
 api_v1_router.include_router(task_router)
+api_v1_router.include_router(diary_note_router)
 api_v1_router.include_router(productivity_router)
 api_v1_router.include_router(leave_router)
 api_v1_router.include_router(hr_policy_router)

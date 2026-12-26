@@ -115,6 +115,26 @@ async def main() -> None:
                 {"mgr": reports_to, "email": email},
             )
 
+        # A demo farmer. The suite assumes one exists - the knowledge
+        # autofeed tests take "SELECT id FROM farmers LIMIT 1" as given -
+        # and on a genuinely empty database there is none, so four tests
+        # error in a full run and pass when run alone, because by then an
+        # earlier run has left one behind. Seeding it makes the suite
+        # independent of what ran before it.
+        await session.execute(
+            text(
+                """
+                INSERT INTO farmers (id, name, phone, village, taluk, district,
+                                     crop, cents, created_by, is_deleted)
+                SELECT :id, 'Demo Farmer', '9812345670', 'Demo Village', 'Demo Taluk',
+                       'Coimbatore', 'Paddy', 100,
+                       (SELECT id FROM users WHERE email = 'dinesh@vishakan.com'), false
+                WHERE NOT EXISTS (SELECT 1 FROM farmers WHERE phone = '9812345670')
+                """
+            ),
+            {"id": uuid.uuid4()},
+        )
+
         await session.commit()
 
         rows = (
@@ -128,7 +148,7 @@ async def main() -> None:
             )
         ).all()
 
-    print(f"{len(rows)} demo accounts ready (password: {DEMO_PASSWORD})")
+    print(f"{len(rows)} demo accounts ready (password: {DEMO_PASSWORD}), plus one demo farmer")
     for r in rows:
         print(f"  {r.email:24} {r.role:14} reports to {r.mgr}")
 

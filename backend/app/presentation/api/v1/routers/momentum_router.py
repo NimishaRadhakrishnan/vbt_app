@@ -469,6 +469,7 @@ async def get_quarterly_momentum(
                 """
                 SELECT COUNT(*) FROM tasks
                 WHERE assigned_to = :user_id AND status = 'done'
+                AND requires_review = true AND is_private = false
                 AND completed_at >= :month_start AND completed_at < :next_month
                 """
             ).bindparams(user_id=current_user.user_id, month_start=month_start, next_month=next_month)

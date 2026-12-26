@@ -73,3 +73,60 @@ async def db_session():
             yield session
         finally:
             await session.rollback()
+
+
+# --- Officers must not leak between test modules ---
+#
+# Several modules create field officers and never remove them. The
+# officers survive the module, and `POST /kpi/statements/close`
+# correctly refuses to close a period while active officers have no
+# sales figures - so test_kpi_statements::test_full_lifecycle fails, not
+# because anything is broken, but because of who else ran first. The
+# same pollution made four autofeed tests pass alone and fail in a full
+# run.
+#
+# Fixing eight fixtures individually would fix it until the ninth is
+# written. This retires every non-seed officer after each module
+# instead, so a module can only ever see officers it created itself.
+#
+# Soft-deleted, not deleted: the rows are referenced by tasks, visits
+# and orders those tests also created, and altering a foreign key to
+# make a DELETE succeed is exactly the mistake that produced the v4
+# cancellation bug. `is_deleted = true` is how the product retires a
+# departed officer, and it is what the KPI close check filters on.
+import pytest as _pytest_for_cleanup  # noqa: E402
+
+
+def _retire_leftover_officers() -> None:
+    import os as _os
+
+    import psycopg2  # imported lazily: only the cleanup path needs it
+
+    dsn = (
+        f"host={_os.getenv('POSTGRES_HOST', '127.0.0.1')} "
+        f"port={_os.getenv('POSTGRES_PORT', '5432')} "
+        f"dbname={_os.getenv('POSTGRES_DB', 'vbt')} "
+        f"user={_os.getenv('POSTGRES_USER', 'vbt')} "
+        f"password={_os.getenv('POSTGRES_PASSWORD', 'test-password')}"
+    )
+    try:
+        with psycopg2.connect(dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE users SET is_deleted = true
+                    WHERE is_deleted = false
+                      AND role = 'field_officer'
+                      AND email NOT LIKE '%@vishakan.com'
+                    """
+                )
+    except Exception:
+        # Cleanliness is best-effort. A failure here must not turn a
+        # passing module into an error.
+        pass
+
+
+@_pytest_for_cleanup.fixture(scope="module", autouse=True)
+def _retire_officers_after_module():
+    yield
+    _retire_leftover_officers()

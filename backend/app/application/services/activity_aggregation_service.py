@@ -69,6 +69,10 @@ _OFFICER_ACTIVITY_SUMMARY_SQL = """
             COUNT(*) FILTER (WHERE status = 'done') AS completed
         FROM tasks
         WHERE due_date BETWEEN :period_start AND :period_end
+          -- Phase 1 scoring guard: only reviewed, non-private tasks count.
+          -- requires_review defaults TRUE, so everything that existed before
+          -- phase 1 still counts exactly as it did.
+          AND requires_review = true AND is_private = false
         GROUP BY assigned_to
     ) task_stats ON task_stats.assigned_to = u.id
 
@@ -123,7 +127,7 @@ _MOMENTUM_SCORE_SQL = """
                 ELSE 6 END
             ELSE 0 END
         ), 0)
-        FROM tasks WHERE assigned_to = u.id
+        FROM tasks WHERE assigned_to = u.id AND requires_review = true AND is_private = false
     ) + (
         SELECT COUNT(*) * 5 FROM kudos WHERE to_user_id = u.id
     )
@@ -132,7 +136,8 @@ _MOMENTUM_SCORE_SQL = """
 _MONTHLY_COMPLETED_SQL = """
     (
         SELECT COUNT(*) FROM tasks
-        WHERE assigned_to = u.id AND status = 'done' AND completed_at >= :start_of_month
+        WHERE assigned_to = u.id AND status = 'done' AND requires_review = true AND is_private = false
+          AND completed_at >= :start_of_month
     )
 """
 
@@ -152,7 +157,7 @@ _MONTHLY_TARGET_SQL = """
 _PREVIOUS_PERIOD_TO_DATE_COMPLETED_SQL = """
     (
         SELECT COUNT(*) FROM tasks
-        WHERE assigned_to = u.id AND status = 'done'
+        WHERE assigned_to = u.id AND status = 'done' AND requires_review = true AND is_private = false
           AND completed_at >= :start_of_last_month AND completed_at < :last_month_cutoff
     )
 """

@@ -33,6 +33,7 @@ async def check_momentum_milestones(
             SELECT COUNT(*) FROM tasks
             WHERE assigned_to = :uid
               AND status = 'done'
+              AND requires_review = true AND is_private = false
               AND completed_at >= :sow
               AND completed_at < :eow_plus_1
         """).bindparams(
@@ -89,13 +90,15 @@ async def check_momentum_milestones(
             target_type = metric.split(":")[1]
             if related_type == target_type:
                 c_res = await session.execute(
-                    text("SELECT COUNT(*) FROM tasks WHERE assigned_to = :uid AND status = 'done' AND related_type = :tt")
+                    text("SELECT COUNT(*) FROM tasks WHERE assigned_to = :uid AND status = 'done' "
+                     "AND requires_review = true AND is_private = false AND related_type = :tt")
                     .bindparams(uid=user_id, tt=target_type)
                 )
                 count = c_res.scalar() or 0
         elif metric == "on_time_reports":
             c_res = await session.execute(
-                text("SELECT COUNT(*) FROM tasks WHERE assigned_to = :uid AND status = 'done' AND DATE(completed_at) <= due_date")
+                text("SELECT COUNT(*) FROM tasks WHERE assigned_to = :uid AND status = 'done' "
+                "AND requires_review = true AND is_private = false AND DATE(completed_at) <= due_date")
                 .bindparams(uid=user_id)
             )
             count = c_res.scalar() or 0

@@ -46,7 +46,31 @@ async def _sales_officer(s, sales_pct=1.0):
     return so
 
 
-async def test_one_nudge_a_day_and_each_only_once(clean):
+async def test_one_nudge_a_day_and_each_only_once(clean, monkeypatch):
+    """Pinned to a fixed day, because the nudge list is calendar-aware.
+
+    kpi_nudges takes the day it is nudging FOR as an argument, but
+    kpi_overview computes the period - and `days_left` - from the real
+    clock. In production the two always agree, because the job passes
+    no date. Here they do not, and one of the messages fires only when
+    the real month has exactly 7 days left: this test passed for 11
+    months of the year and failed around the 24th of December.
+
+    Freezing the clock the overview reads keeps the test honest about
+    everything it actually asserts, without changing product behaviour
+    that other tests in this file depend on.
+    """
+    import app.application.use_cases.kpi_overview as _ov
+    from app.infrastructure.config.company_time import company_today as _real_today
+
+    # The FIRST of whatever month it really is. Deliberately not a fixed
+    # calendar date: the period must stay the current month, or the
+    # fixture's figures belong to a different period and the first nudge
+    # has nothing to say. Day 1 keeps the same period while making
+    # days_left the length of the month, which is never 7.
+    _pinned = _real_today().replace(day=1)
+    monkeypatch.setattr(_ov, "company_today", lambda: _pinned)
+
     s = clean
     so = await _sales_officer(s)
     first = await nud.nudge_officer(s, so, TUE)

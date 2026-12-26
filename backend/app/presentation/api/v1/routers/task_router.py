@@ -19,6 +19,7 @@ from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.config.company_time import company_today
@@ -28,6 +29,17 @@ from app.domain.entities.notification import Notification
 from app.core.container import get_notification_repository
 from app.domain.value_objects.role import Role
 from app.infrastructure.database.session import get_db_session
+from app.application.services import task_rules
+from app.application.services.task_access import (
+    TASK_FORBIDDEN,
+    assert_may_assign_to,
+    review_needed,
+    TASK_NOT_FOUND,
+    load_task_access,
+    validate_watcher,
+    visible_tasks_filter,
+)
+from app.infrastructure.repositories import task_detail_repository as task_repo
 from app.application.services.officer_scope import (
     can_supervise_officer,
     is_admin,
@@ -37,6 +49,9 @@ from app.application.services.officer_scope import (
 )
 from app.presentation.api.v1.dependencies import CurrentUser, TeamAccess, require_role
 from app.presentation.schemas.task_schemas import (
+    TaskDetailResponse,
+    TaskNoteRequest,
+    TaskWatcherRequest,
     TaskCreateRequest,
     TaskResponse,
     TaskReviewRequest,
@@ -70,7 +85,9 @@ _SELECT_TASK_SQL = """
         assignee.full_name AS assigned_to_name,
         t.assigned_by,
         assigner.full_name AS assigned_by_name,
-        t.due_date, t.status, t.related_type, t.related_id,
+        t.due_date, t.due_time, t.status, t.related_type, t.related_id,
+        t.task_type, t.priority, t.requires_review, t.is_private,
+        t.dealer_id, t.supplier_name,
         t.proof_photo_url, t.proof_gps_lat, t.proof_gps_lng,
         t.reviewed_by,
         reviewer.full_name AS reviewed_by_name,
@@ -88,7 +105,11 @@ def _row_to_response(row) -> TaskResponse:
     # the task is out of the officer's hands once submitted, so it
     # shouldn't be flagged overdue even if due_date has passed while it
     # sits waiting for a manager to review it.
-    is_overdue = row.status not in ("done", "cancelled", "pending_review") and row.due_date < company_today()
+    # due_time makes a task late before midnight. Without one the rule
+    # is unchanged: overdue only once the day has ended.
+    is_overdue = row.status not in ("done", "cancelled", "pending_review") and task_rules.is_overdue(
+        row.due_date, getattr(row, "due_time", None)
+    )
     return TaskResponse(
         id=row.id,
         title=row.title,
@@ -112,7 +133,75 @@ def _row_to_response(row) -> TaskResponse:
         completed_at=row.completed_at,
         created_at=row.created_at,
         updated_at=row.updated_at,
+        task_type=getattr(row, "task_type", "general"),
+        priority=getattr(row, "priority", "normal"),
+        due_time=getattr(row, "due_time", None),
+        requires_review=getattr(row, "requires_review", True),
+        is_private=getattr(row, "is_private", False),
+        dealer_id=getattr(row, "dealer_id", None),
+        supplier_name=getattr(row, "supplier_name", None),
     )
+
+
+def _is_client_request_conflict(exc) -> bool:
+    """True when the failure is the idempotency index, not some other one.
+
+    Checked by name so a genuine conflict elsewhere - a duplicate email,
+    say - still surfaces as an error instead of being swallowed and
+    answered with somebody else's row.
+    """
+    return "client_request" in str(getattr(exc, "orig", exc)).lower()
+
+
+def _apply_task_filters(query, params, task_type, priority, due_from, due_to,
+                        overdue, status_filter):
+    """The phase 1 filters, shared by the default list and ?watching=true
+    so the two cannot answer differently."""
+    if task_type is not None:
+        if task_type not in task_rules.TASK_TYPES:
+            raise HTTPException(status_code=400, detail=f"Invalid task_type. One of {task_rules.TASK_TYPES}.")
+        query += " AND t.task_type = :task_type"
+        params["task_type"] = task_type
+    if priority is not None:
+        if priority not in task_rules.PRIORITIES:
+            raise HTTPException(status_code=400, detail=f"Invalid priority. One of {task_rules.PRIORITIES}.")
+        query += " AND t.priority = :priority"
+        params["priority"] = priority
+    if due_from is not None:
+        query += " AND t.due_date >= :due_from"
+        params["due_from"] = due_from
+    if due_to is not None:
+        query += " AND t.due_date <= :due_to"
+        params["due_to"] = due_to
+    if status_filter is not None:
+        if status_filter not in _ALLOWED_STATUSES:
+            raise HTTPException(status_code=400, detail=f"Invalid status filter. Must be one of {_ALLOWED_STATUSES}.")
+        query += " AND t.status = :status_filter"
+        params["status_filter"] = status_filter
+    if overdue:
+        # Company-local now, passed in, so the database never has to
+        # agree with the app about the timezone. A task already finished
+        # or cancelled is not overdue however old its date.
+        query += (" AND t.status NOT IN ('done','cancelled','pending_review') AND "
+                  + task_rules.overdue_sql_condition())
+        params.update(task_rules.overdue_params())
+    return query, params
+
+
+def _raise_if_denied(loaded) -> None:
+    """Turn a task_access sentinel into the right HTTP answer.
+
+    404 for a private task the caller may not see - a 403 would confirm
+    it exists. 403 for the ordinary out-of-scope case, unchanged from
+    before phase 1.
+    """
+    if loaded == TASK_NOT_FOUND:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+    if loaded == TASK_FORBIDDEN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This task belongs to an officer outside your team.",
+        )
 
 
 @router.post("", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
@@ -122,53 +211,148 @@ async def create_task(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     notification_repo: Annotated[NotificationRepository, Depends(get_notification_repository)],
 ) -> TaskResponse:
+    # Idempotency: a retried create returns the first task rather than a
+    # second one. Checked before anything is written.
+    if payload.client_request_id:
+        existing_id = await task_repo.find_task_by_client_request(
+            session, current_user.user_id, payload.client_request_id
+        )
+        if existing_id is not None:
+            found = await session.execute(
+                text(_SELECT_TASK_SQL + " WHERE t.id = :id").bindparams(id=existing_id)
+            )
+            return _row_to_response(found.first())
+
+    # One shared rule for who may be given work - the same function the
+    # diary path uses, so neither doorway can drift from the other.
+    await assert_may_assign_to(session, current_user, payload.assigned_to)
     assignee_check = await session.execute(
         text("SELECT id, full_name FROM users WHERE id = :id").bindparams(id=payload.assigned_to)
     )
     assignee_row = assignee_check.first()
-    if not assignee_row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assigned officer not found.")
 
-    # Rule (a): a manager acts only within their own reporting line.
-    # require_role(ADMIN, MANAGER) on the decorator checks the role string
-    # and nothing else, so any manager could act on any officer's task in
-    # the company.
-    if not is_admin(current_user) and not await can_supervise_officer(
-        session, current_user, payload.assigned_to
-    ):
+    task_type = payload.task_type or "general"
+    if task_type not in task_rules.TASK_TYPES:
+        raise HTTPException(status_code=400, detail=f"Invalid task_type. One of {task_rules.TASK_TYPES}.")
+    priority = payload.priority or task_rules.default_priority(task_type)
+    if priority not in task_rules.PRIORITIES:
+        raise HTTPException(status_code=400, detail=f"Invalid priority. One of {task_rules.PRIORITIES}.")
+    if payload.requires_review is not None and not task_rules.review_override_allowed(task_type):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You can only assign tasks to officers in your own team.",
+            status_code=400,
+            detail="A diary task is never reviewed; requires_review cannot be set for it.",
         )
+    # A diary entry is private unless the creator says otherwise. It is
+    # a note to oneself; defaulting it to visible would publish the
+    # contents of someone's diary.
+    if payload.is_private is None:
+        is_private = task_type == "diary"
+    else:
+        is_private = bool(payload.is_private)
+
+    requires_review = review_needed(
+        task_type, payload.requires_review,
+        is_private=is_private,
+        assignee_id=payload.assigned_to,
+        creator_id=current_user.user_id,
+    )
+
+    # ITEM 10: an unknown dealer or product is a bad request, not a
+    # database error. These are real foreign keys, so without the check
+    # the client got a 409 from the constraint or a 500 from asyncpg.
+    if payload.dealer_id is not None:
+        exists = (await session.execute(
+            text("SELECT 1 FROM dealers WHERE id = :d"), {"d": payload.dealer_id}
+        )).first()
+        if exists is None:
+            raise HTTPException(status_code=400, detail="That dealer does not exist.")
+    for item in (payload.items or []):
+        if item.product_id is not None:
+            exists = (await session.execute(
+                text("SELECT 1 FROM products WHERE id = :p"), {"p": item.product_id}
+            )).first()
+            if exists is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"No product with id {item.product_id}.",
+                )
 
     task_id = uuid.uuid4()
-    now = datetime.now(timezone.utc)
-    await session.execute(
-        text("""
-            INSERT INTO tasks (id, title, description, assigned_to, assigned_by, due_date, status, related_type, related_id, created_at, updated_at)
-            VALUES (:id, :title, :description, :assigned_to, :assigned_by, :due_date, 'assigned', :related_type, :related_id, :now, :now)
-        """).bindparams(
-            id=task_id,
+    try:
+        await task_repo.insert_task(
+            session,
+            task_id=task_id,
             title=payload.title,
             description=payload.description,
             assigned_to=payload.assigned_to,
             assigned_by=current_user.user_id,
             due_date=payload.due_date,
-            related_type=payload.related_type,
-            related_id=payload.related_id,
-            now=now,
+            due_time=payload.due_time,
+            task_type=task_type,
+            priority=priority,
+            requires_review=requires_review,
+            is_private=is_private,
+            dealer_id=payload.dealer_id,
+            supplier_name=payload.supplier_name,
+            client_request_id=payload.client_request_id,
         )
-    )
-    await session.commit()
+        # related_type/related_id are not part of insert_task's signature
+        # because they predate phase 1; set them separately so the current
+        # phone app's payload keeps working exactly as before.
+        if payload.related_type or payload.related_id:
+            await session.execute(
+                text("UPDATE tasks SET related_type = :rt, related_id = :ri WHERE id = :id"),
+                {"rt": payload.related_type, "ri": payload.related_id, "id": task_id},
+            )
 
-    await notification_repo.add(
-        Notification(
-            user_id=payload.assigned_to,
-            title="New task assigned",
-            message=f'You have a new task: "{payload.title}" — due {payload.due_date.isoformat()}.',
-            type="task_assigned",
+        if payload.items:
+            await task_repo.add_items(session, task_id, payload.items)
+
+        for watcher_id in (payload.watchers or []):
+            problem = await validate_watcher(session, watcher_id)
+            if problem:
+                raise HTTPException(status_code=400, detail=problem)
+            await task_repo.add_watcher(session, task_id, watcher_id, current_user.user_id)
+
+        await task_repo.record_event(
+            session, task_id, "created", current_user.user_id,
+            new_value=f"{task_type}/{priority}, due {payload.due_date.isoformat()}",
         )
-    )
+        await session.commit()
+    except IntegrityError as exc:
+        # Five taps at once. The pre-flight check above passes in all
+        # five before any of them commits, so the unique index is what
+        # actually keeps it to one row - correct, but the losers were
+        # answering 409, and a retry is not an error.
+        #
+        # The try has to start at the INSERT, not at the commit: asyncpg
+        # executes immediately, so the violation surfaces there for
+        # whichever callers arrive after the winner has committed. With
+        # the try around the commit alone, those still answered 409.
+        await session.rollback()
+        if payload.client_request_id and _is_client_request_conflict(exc):
+            winner = await task_repo.find_task_by_client_request(
+                session, current_user.user_id, payload.client_request_id
+            )
+            if winner is not None:
+                found = await session.execute(
+                    text(_SELECT_TASK_SQL + " WHERE t.id = :id").bindparams(id=winner)
+                )
+                return _row_to_response(found.first())
+        raise
+
+    # A private task's notifications go only to people who can see it -
+    # which the assignee and watchers can, by definition.
+    # Nobody needs telling about a task they just gave themselves.
+    if payload.assigned_to != current_user.user_id:
+        await notification_repo.add(
+            Notification(
+                user_id=payload.assigned_to,
+                title="New task assigned",
+                message=f'You have a new task: "{payload.title}" — due {payload.due_date.isoformat()}.',
+                type="task_assigned",
+            )
+        )
 
     result = await session.execute(text(_SELECT_TASK_SQL + " WHERE t.id = :id").bindparams(id=task_id))
     return _row_to_response(result.first())
@@ -180,6 +364,12 @@ async def list_tasks(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     assigned_to: Optional[uuid.UUID] = None,
     status_filter: Optional[str] = None,
+    task_type: Optional[str] = None,
+    priority: Optional[str] = None,
+    due_from: Optional[date] = None,
+    due_to: Optional[date] = None,
+    overdue: Optional[bool] = None,
+    watching: Optional[bool] = None,
 ) -> list[TaskResponse]:
     # RBAC, enforced server-side: `assigned_to` cannot be used to look at
     # somebody outside the caller's reporting line, whatever the frontend
@@ -197,6 +387,29 @@ async def list_tasks(
     # task in the company to anyone signed in. `restrict_to_ids` sat
     # imported and uncalled the whole time. tests/integration/
     # test_task_list_scope.py exists to make that impossible to repeat.
+    # ?watching=true is a SEPARATE list, deliberately.
+    #
+    # Watched tasks are NOT folded into the default list: the installed
+    # phone app renders whatever /tasks returns as the officer's own
+    # work, so adding other people's tasks to it would silently put
+    # someone else's job on their screen. A caller that wants them has
+    # to ask.
+    if watching:
+        query = _SELECT_TASK_SQL + (
+            " WHERE t.is_deleted = false"
+            " AND EXISTS (SELECT 1 FROM task_watchers w"
+            "             WHERE w.task_id = t.id AND w.user_id = :me)"
+        )
+        params = {"me": current_user.user_id}
+        # No privacy filter here on purpose: being a watcher IS the
+        # permission, including for a private task.
+        query, params = _apply_task_filters(
+            query, params, task_type, priority, due_from, due_to, overdue, status_filter
+        )
+        query += " ORDER BY t.due_date ASC, t.created_at DESC"
+        result = await session.execute(text(query), params)
+        return [_row_to_response(row) for row in result.all()]
+
     allowed = await visible_officer_ids(session, current_user)
     if assigned_to is not None and allowed is not None and assigned_to not in allowed:
         raise HTTPException(
@@ -218,6 +431,18 @@ async def list_tasks(
             raise HTTPException(status_code=400, detail=f"Invalid status filter. Must be one of {_ALLOWED_STATUSES}.")
         query += " AND t.status = :status_filter"
         params["status_filter"] = status_filter
+
+    # Privacy, applied here so no list, count or export has to remember:
+    # a private task is absent for everyone but its creator, assignee and
+    # watchers - other admins and HR included.
+    privacy_sql, privacy_params = visible_tasks_filter(current_user)
+    query += privacy_sql
+    params.update(privacy_params)
+
+    query, params = _apply_task_filters(
+        query, params, task_type, priority, due_from, due_to, overdue, None
+    )
+
     query += " ORDER BY t.due_date ASC, t.created_at DESC"
 
     # execute(text, params), NOT text(query).bindparams(**params): the
@@ -227,23 +452,30 @@ async def list_tasks(
     return [_row_to_response(row) for row in result.all()]
 
 
-@router.get("/{task_id}", response_model=TaskResponse)
+@router.get("/{task_id}", response_model=TaskDetailResponse)
 async def get_task(
     task_id: uuid.UUID,
     current_user: CurrentUser,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> TaskResponse:
+) -> TaskDetailResponse:
+    """The task, plus its items, watchers and history.
+
+    A private task someone may not see is a 404, not a 403 - a 403 would
+    confirm the task exists and that something is being kept from them,
+    which for a private diary entry is most of what is being kept.
+    """
+    loaded = await load_task_access(session, current_user, task_id)
+    _raise_if_denied(loaded)
+
     result = await session.execute(text(_SELECT_TASK_SQL + " WHERE t.id = :id").bindparams(id=task_id))
     row = result.first()
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
-
-    if row.assigned_to is not None and not await can_view_officer(
-        session, current_user, row.assigned_to
-    ):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only view your own tasks.")
-
-    return _row_to_response(row)
+    base = _row_to_response(row)
+    return TaskDetailResponse(
+        **base.model_dump(),
+        items=await task_repo.list_items(session, task_id),
+        watchers=await task_repo.list_watchers(session, task_id),
+        history=await task_repo.list_events(session, task_id),
+    )
 
 
 @router.patch("/{task_id}", response_model=TaskResponse)
@@ -254,20 +486,15 @@ async def update_task(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     notification_repo: Annotated[NotificationRepository, Depends(get_notification_repository)],
 ) -> TaskResponse:
+    # 404, not 403, for a private task this person may not see.
+    loaded = await load_task_access(session, current_user, task_id)
+    _raise_if_denied(loaded)
+    _row, access = loaded
+
     existing = await session.execute(text(_SELECT_TASK_SQL + " WHERE t.id = :id").bindparams(id=task_id))
     existing_row = existing.first()
-    if not existing_row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
 
-    # Rule (a): a manager acts only within their own reporting line.
-    # require_role(ADMIN, MANAGER) on the decorator checks the role string
-    # and nothing else, so any manager could act on any officer's task in
-    # the company.
-    # The parameter was `_current_user`: the underscore said plainly that
-    # the signed-in user was accepted and then ignored.
-    if not is_admin(current_user) and not await can_supervise_officer(
-        session, current_user, existing_row.assigned_to
-    ):
+    if not access.may_edit:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This task belongs to an officer outside your team.",
@@ -277,21 +504,47 @@ async def update_task(
     if not fields_to_update:
         return _row_to_response(existing_row)
 
+    # The deadline has its own rule: the creator or any admin, and the
+    # assignee's manager unless an admin created the task. For a private
+    # task, the creator alone.
+    if ("due_date" in fields_to_update or "due_time" in fields_to_update) and not access.may_change_deadline:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the task's creator or an admin can change this deadline.",
+        )
+
+    # Privacy is the creator's to set. An admin turning someone's private
+    # task public would defeat the whole feature.
+    if "is_private" in fields_to_update and not access.may_toggle_privacy:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the person who created this task can change whether it is private.",
+        )
+
+    if "priority" in fields_to_update and fields_to_update["priority"] not in task_rules.PRIORITIES:
+        raise HTTPException(status_code=400, detail=f"Invalid priority. One of {task_rules.PRIORITIES}.")
+
     if "assigned_to" in fields_to_update:
         # Reassignment has to stay inside the line too, or rule (a) is
         # one PATCH away from being bypassed.
-        if not is_admin(current_user) and not await can_supervise_officer(
-            session, current_user, fields_to_update["assigned_to"]
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You can only reassign tasks to officers in your own team.",
+        # Same shared rule as create and the diary path.
+        await assert_may_assign_to(session, current_user, fields_to_update["assigned_to"])
+
+    # A private task assigned to its own creator can never be reviewed -
+    # nobody else can see it. Recomputed here as well as on create,
+    # because switching privacy on, or reassigning, can turn an ordinary
+    # task into exactly that case and strand it unfinishable.
+    if "is_private" in fields_to_update or "assigned_to" in fields_to_update:
+        will_be_private = bool(fields_to_update.get("is_private", existing_row.is_private))
+        will_be_assigned_to = fields_to_update.get("assigned_to", existing_row.assigned_to)
+        if will_be_private and will_be_assigned_to == existing_row.assigned_by:
+            fields_to_update["requires_review"] = False
+        elif existing_row.requires_review is False and not will_be_private:
+            # Leaving the private-to-self case: restore the type's own
+            # default rather than silently keeping "no review".
+            fields_to_update["requires_review"] = task_rules.resolve_requires_review(
+                existing_row.task_type, None
             )
-        assignee_check = await session.execute(
-            text("SELECT id FROM users WHERE id = :id").bindparams(id=fields_to_update["assigned_to"])
-        )
-        if not assignee_check.first():
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assigned officer not found.")
 
     set_clauses = ", ".join(f"{field} = :{field}" for field in fields_to_update)
     fields_to_update["id"] = task_id
@@ -299,9 +552,36 @@ async def update_task(
     await session.execute(
         text(f"UPDATE tasks SET {set_clauses}, updated_at = :updated_at WHERE id = :id").bindparams(**fields_to_update)
     )
+
+    # Add-only history, with old and new, for the changes worth tracing.
+    changed = payload.model_dump(exclude_unset=True)
+    if "due_date" in changed or "due_time" in changed:
+        await task_repo.record_event(
+            session, task_id, "deadline", current_user.user_id,
+            old_value=f"{existing_row.due_date} {existing_row.due_time or ''}".strip(),
+            new_value=f"{changed.get('due_date', existing_row.due_date)} "
+                      f"{changed.get('due_time', existing_row.due_time) or ''}".strip(),
+        )
+    if "assigned_to" in changed:
+        await task_repo.record_event(
+            session, task_id, "assignee", current_user.user_id,
+            old_value=await task_repo.describe_user(session, existing_row.assigned_to),
+            new_value=await task_repo.describe_user(session, changed["assigned_to"]),
+        )
+    if "priority" in changed:
+        await task_repo.record_event(
+            session, task_id, "priority", current_user.user_id,
+            old_value=existing_row.priority, new_value=changed["priority"],
+        )
+    if "is_private" in changed:
+        await task_repo.record_event(
+            session, task_id, "privacy", current_user.user_id,
+            old_value=str(existing_row.is_private), new_value=str(changed["is_private"]),
+        )
     await session.commit()
 
-    if "assigned_to" in payload.model_dump(exclude_unset=True):
+    if ("assigned_to" in payload.model_dump(exclude_unset=True)
+            and fields_to_update["assigned_to"] != current_user.user_id):
         await notification_repo.add(
             Notification(
                 user_id=fields_to_update["assigned_to"],
@@ -332,18 +612,33 @@ async def update_task_status(
     # until someone has reviewed the submitted proof. This keeps exactly
     # one code path responsible for setting status='done', rather than
     # this endpoint and /review both being able to, with different rules.
-    if payload.status == "done":
+    # 404, not 403, for a private task this person may not see.
+    loaded = await load_task_access(session, current_user, task_id)
+    _raise_if_denied(loaded)
+    _row, access = loaded
+
+    existing = await session.execute(text(_SELECT_TASK_SQL + " WHERE t.id = :id").bindparams(id=task_id))
+    existing_row = existing.first()
+
+    # Phase 1: a task that needs no review is finished when the assignee
+    # says so - an order placed is placed, and routing it through a
+    # review queue would leave real deadlines waiting on a manager.
+    #
+    # The installed phone app knows nothing about requires_review and
+    # sends pending_review to mean "I have finished". For a no-review
+    # task that is treated as done, so the old build keeps working
+    # without an update.
+    no_review = not existing_row.requires_review
+    if no_review and payload.status == "pending_review":
+        payload = payload.model_copy(update={"status": "done"})
+
+    if payload.status == "done" and not no_review:
         raise HTTPException(
             status_code=400,
             detail="Tasks can no longer be marked done directly. Submit for review "
                    "(status='pending_review'), then an admin/manager approves via "
                    "PATCH /tasks/{task_id}/review.",
         )
-
-    existing = await session.execute(text(_SELECT_TASK_SQL + " WHERE t.id = :id").bindparams(id=task_id))
-    existing_row = existing.first()
-    if not existing_row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
 
     owns_it = existing_row.assigned_to == current_user.user_id
     # Rule (a): a ROLE is not a scope. `role in (admin, manager)` let any
@@ -353,17 +648,26 @@ async def update_task_status(
     # officer counted as their own supervisor, walked past the rule (b)
     # refusal, and was told a reason was required - which implies they
     # could cancel if they supplied one. They cannot.
-    may_supervise = is_admin(current_user) or (
-        existing_row.assigned_to != current_user.user_id
-        and await can_supervise_officer(session, current_user, existing_row.assigned_to)
-    )
+    may_supervise = access.may_cancel
+    # A watcher reads and comments. Nothing else.
+    #
+    # This condition said `and not access.is_watcher`, which let a
+    # watcher PAST the refusal instead of into it - an officer from
+    # another team, added as a watcher, could set in_progress,
+    # pending_review and assigned, and complete an order_placement
+    # task. The watcher clause is simply gone; being a watcher has no
+    # bearing on who may move a task.
     if not owns_it and not may_supervise:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="This task belongs to an officer outside your team.",
         )
 
-    if payload.status not in _OFFICER_SETTABLE_STATUSES and not may_supervise:
+    settable_by_assignee = set(_OFFICER_SETTABLE_STATUSES)
+    if no_review:
+        # The whole point of requires_review=false.
+        settable_by_assignee.add("done")
+    if payload.status not in settable_by_assignee and not may_supervise:
         # Rule (b): the officer owns the task but may not cancel it.
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -403,6 +707,13 @@ async def update_task_status(
 
     if payload.status == "cancelled":
         reason = (payload.cancellation_reason or "").strip()
+        if not reason and existing_row.task_type == "diary":
+            # A diary entry is the creator's note to themselves. Making
+            # them justify dropping their own reminder is friction for
+            # nothing, but the column is still filled so the history
+            # reads sensibly.
+            reason = "No longer needed"
+            payload = payload.model_copy(update={"cancellation_reason": reason})
         if not reason:
             raise HTTPException(
                 status_code=400,
@@ -433,7 +744,13 @@ async def update_task_status(
                                     ELSE cancelled_by END,
                 cancellation_reason = CASE WHEN :status = 'cancelled' THEN :cancel_reason
                                            WHEN :reopening THEN NULL
-                                           ELSE cancellation_reason END
+                                           ELSE cancellation_reason END,
+                -- A no-review task is complete when the assignee says so.
+                -- reviewed_by stays NULL on purpose: nobody reviewed it,
+                -- and recording a reviewer would be a lie in the record.
+                completed_at = CASE WHEN :status = 'done' THEN now()
+                                    WHEN :reopening THEN NULL
+                                    ELSE completed_at END
             WHERE id = :id
         """).bindparams(
             status=payload.status,
@@ -447,7 +764,28 @@ async def update_task_status(
             id=task_id,
         )
     )
+    await task_repo.record_event(
+        session, task_id, "status", current_user.user_id,
+        old_value=existing_row.status, new_value=payload.status,
+        note=("completed by assignee, no review needed"
+              if (no_review and payload.status == "done") else None),
+    )
     await session.commit()
+
+    # Tell the creator their no-review task is finished - they asked for
+    # it and nobody reviewed it, so this notification is the only signal
+    # they get. Private tasks are safe here: the creator can see it by
+    # definition.
+    if (no_review and payload.status == "done" and existing_row.assigned_by
+            and existing_row.assigned_by != current_user.user_id):
+        await notification_repo.add(
+            Notification(
+                user_id=existing_row.assigned_by,
+                title="Task completed",
+                message=f'{existing_row.assigned_to_name} completed "{existing_row.title}".',
+                type="task_completed",
+            )
+        )
 
     if payload.status == "pending_review" and existing_row.assigned_by:
         await notification_repo.add(
@@ -471,10 +809,22 @@ async def review_task(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     notification_repo: Annotated[NotificationRepository, Depends(get_notification_repository)],
 ) -> TaskResponse:
+    # Privacy first: reviewing is a way of reading, so a private task
+    # this person may not see must be a 404 here too.
+    _raise_if_denied(await load_task_access(session, current_user, task_id))
+
     existing = await session.execute(text(_SELECT_TASK_SQL + " WHERE t.id = :id").bindparams(id=task_id))
     existing_row = existing.first()
     if not existing_row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+
+    # A task that needs no review cannot be reviewed. Approving one
+    # would invent an approver for work nobody checked.
+    if not existing_row.requires_review:
+        raise HTTPException(
+            status_code=400,
+            detail="This task does not need review; the assignee completes it directly.",
+        )
 
     # Rule (a): approving another team's work is still acting on it.
     #
@@ -553,3 +903,109 @@ async def review_task(
 
     result = await session.execute(text(_SELECT_TASK_SQL + " WHERE t.id = :id").bindparams(id=task_id))
     return _row_to_response(result.first())
+
+
+# ---------------------------------------------------------------------
+# Phase 1: notes and watchers
+# ---------------------------------------------------------------------
+#
+# Every one of these answers 404 rather than 403 when the caller may not
+# see a private task, and they all go through load_task_access so the
+# rule lives in one place.
+
+
+@router.post("/{task_id}/notes", status_code=status.HTTP_201_CREATED)
+async def add_task_note(
+    task_id: uuid.UUID,
+    payload: TaskNoteRequest,
+    current_user: CurrentUser,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    """Add a note to the task's history.
+
+    Anyone who can see the task can add one - watchers included. That is
+    the whole of a watcher's power: read, and comment.
+    """
+    loaded = await load_task_access(session, current_user, task_id)
+    _raise_if_denied(loaded)
+    _row, access = loaded
+
+    # HR reads the whole company and changes nothing - and a note is a
+    # change: it goes into the task's permanent history. HR may comment
+    # only where HR has been deliberately brought in as a watcher.
+    if str(current_user.role) == Role.HR.value and not access.is_watcher:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="HR accounts are read-only unless added as a watcher of this task.",
+        )
+
+    note = (payload.note or "").strip()
+    if not note:
+        raise HTTPException(status_code=400, detail="A note cannot be empty.")
+
+    event_id = await task_repo.record_event(
+        session, task_id, "note", current_user.user_id, note=note
+    )
+    await session.commit()
+    return {"id": str(event_id), "note": note}
+
+
+@router.post("/{task_id}/watchers", status_code=status.HTTP_201_CREATED)
+async def add_task_watcher(
+    task_id: uuid.UUID,
+    payload: TaskWatcherRequest,
+    current_user: CurrentUser,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    loaded = await load_task_access(session, current_user, task_id)
+    _raise_if_denied(loaded)
+    _row, access = loaded
+
+    if not access.may_manage_watchers:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the task's creator, an admin or the responsible manager can add watchers.",
+        )
+
+    problem = await validate_watcher(session, payload.user_id)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+
+    added = await task_repo.add_watcher(session, task_id, payload.user_id, current_user.user_id)
+    if added:
+        await task_repo.record_event(
+            session, task_id, "watcher_added", current_user.user_id,
+            new_value=await task_repo.describe_user(session, payload.user_id),
+        )
+    await session.commit()
+    return {"added": added, "watchers": await task_repo.list_watchers(session, task_id)}
+
+
+@router.delete("/{task_id}/watchers/{user_id}", status_code=status.HTTP_200_OK)
+async def remove_task_watcher(
+    task_id: uuid.UUID,
+    user_id: uuid.UUID,
+    current_user: CurrentUser,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict:
+    loaded = await load_task_access(session, current_user, task_id)
+    _raise_if_denied(loaded)
+    _row, access = loaded
+
+    # Anyone may take themselves off a task they are watching, whatever
+    # their role - you do not need permission to stop being notified.
+    removing_self = user_id == current_user.user_id
+    if not removing_self and not access.may_manage_watchers:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the task's creator, an admin or the responsible manager can remove watchers.",
+        )
+
+    removed = await task_repo.remove_watcher(session, task_id, user_id)
+    if removed:
+        await task_repo.record_event(
+            session, task_id, "watcher_removed", current_user.user_id,
+            old_value=await task_repo.describe_user(session, user_id),
+        )
+    await session.commit()
+    return {"removed": removed, "watchers": await task_repo.list_watchers(session, task_id)}

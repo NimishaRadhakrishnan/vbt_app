@@ -42,6 +42,11 @@ from app.presentation.api.v1.routers.user_management_router import _to_response
 from app.domain.repositories.user_repository import UserRepository
 from app.core.container import get_user_repository
 from app.domain.value_objects.role import Role
+from app.application.services.task_access import (
+    TASK_FORBIDDEN,
+    TASK_NOT_FOUND,
+    load_task_access,
+)
 from app.infrastructure.audit.audit_log import write_audit_log
 from app.infrastructure.config.company_time import company_today
 from app.infrastructure.database.session import get_db_session
@@ -915,9 +920,15 @@ async def admin_delete_task(
     current_user: _AdminOnly,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> None:
-    existing = await session.execute(text("SELECT id FROM tasks WHERE id = :id AND is_deleted = false").bindparams(id=task_id))
-    if not existing.first():
+    # A private task is invisible to an admin who is not its creator,
+    # assignee or watcher - including here. load_task_access returns None
+    # for both "no such task" and "not yours to see", so this answers 404
+    # either way and cannot be used to probe for private tasks.
+    loaded = await load_task_access(session, current_user, task_id)
+    if loaded == TASK_NOT_FOUND:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
+    if loaded == TASK_FORBIDDEN:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not your team's task.")
 
     await session.execute(text("UPDATE tasks SET is_deleted = true, updated_at = now() WHERE id = :id").bindparams(id=task_id))
     await write_audit_log(
